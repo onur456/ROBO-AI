@@ -2918,14 +2918,32 @@ def pool_worker_count(n_chunks: int) -> int:
 
 
 def write_batch_progress(done: int, total: int) -> None:
+    """Record chunk progress. A locked status file must not abort the batch.
+
+    On Windows the dashboard can be reading progress.json during os.replace,
+    which raises PermissionError (WinError 5).
+    """
     if not PROGRESS_PATH:
         return
     target = Path(PROGRESS_PATH)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"done": int(done), "total": int(total)}
-    temporary = target.with_suffix(target.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(temporary, target)
+    payload = json.dumps({"done": int(done), "total": int(total)})
+    temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    temporary.write_text(payload, encoding="utf-8")
+    for attempt in range(6):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            time.sleep(0.05 * (attempt + 1))
+    try:
+        target.write_text(payload, encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def run_stress_batch_parallel(

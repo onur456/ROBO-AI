@@ -142,5 +142,33 @@ class QueueScheduleTest(unittest.TestCase):
             )
 
 
+class ProgressWriteTest(unittest.TestCase):
+    def tearDown(self) -> None:
+        s3.PROGRESS_PATH = None
+
+    def test_a_locked_progress_file_does_not_abort(self) -> None:
+        import json
+        import tempfile
+
+        previous = os.replace
+        calls = {"n": 0}
+
+        def locked(src, dst):
+            calls["n"] += 1
+            raise PermissionError(5, "Access is denied", src, 5, dst)
+
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                target = Path(folder) / "progress.json"
+                s3.PROGRESS_PATH = str(target)
+                os.replace = locked
+                s3.write_batch_progress(70, 200)
+                self.assertGreaterEqual(calls["n"], 1)
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"done": 70, "total": 200})
+        finally:
+            os.replace = previous
+            s3.PROGRESS_PATH = None
+
+
 if __name__ == "__main__":
     unittest.main()

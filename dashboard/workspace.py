@@ -936,6 +936,55 @@ def run_stress_backend(
     return subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
 
 
+def uploaded_relative_path(name: str) -> Path:
+    """Path inside an uploaded folder. Rejects absolute paths and parent segments."""
+    raw = Path(str(name).replace("\\", "/"))
+    if raw.is_absolute() or any(part in {"", ".", ".."} for part in raw.parts):
+        raise ValueError(f"Unsafe upload path: {name}")
+    return Path(*raw.parts)
+
+
+def model_file_names(names: list[str]) -> list[str]:
+    return [
+        name
+        for name in names
+        if Path(name).suffix.lower() in {".xml", ".urdf"}
+    ]
+
+
+def preferred_model_name(names: list[str]) -> str:
+    """scene.xml is the runnable G1 file. A lone URDF is used as it is."""
+    xmls = model_file_names(names)
+    if not xmls:
+        raise ValueError("The robot folder has no .xml or .urdf file.")
+
+    def rank(name: str) -> tuple[int, str]:
+        base = Path(name).name.lower()
+        if base == "scene.xml":
+            return (0, name)
+        if base.endswith(".urdf"):
+            return (1, name)
+        if "scene" in base and "mjx" not in base and "mjlab" not in base:
+            return (2, name)
+        return (3, name)
+
+    return sorted(xmls, key=rank)[0]
+
+
+def materialize_upload(files, dest: Path, entry_name: str | None = None) -> Path:
+    """Write the uploaded folder, keeping assets/ next to the xml files."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for uploaded in files:
+        relative = uploaded_relative_path(uploaded.name)
+        target = dest / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(uploaded.getvalue())
+    chosen = entry_name or preferred_model_name([uploaded.name for uploaded in files])
+    return dest / uploaded_relative_path(chosen)
+
+
 def enqueue_stress_job(
     model_path: Path,
     episodes: int,
@@ -961,8 +1010,11 @@ def enqueue_stress_job(
     folder = job_queue.job_dir(job_id)
     folder.mkdir(parents=True, exist_ok=True)
     try:
-        model_copy = folder / Path(model_path).name
-        shutil.copy2(model_path, model_copy)
+        source = Path(model_path).resolve()
+        robot_root = source.parent
+        robot_dest = folder / "robot"
+        shutil.copytree(robot_root, robot_dest)
+        model_copy = robot_dest / source.name
         controller_copy = None
         if controller_path is not None:
             controller_copy = folder / Path(controller_path).name
@@ -1054,23 +1106,34 @@ def render_job_queue() -> None:
 
 def render_stress_config() -> None:
     st.subheader("Configure Stress Test")
-    model_file = st.file_uploader(
-        "Robot model",
-        type=["xml", "urdf"],
+    model_files = st.file_uploader(
+        "Robot folder",
+        type=["xml", "urdf", "stl", "obj", "dae", "mtl", "png", "jpg", "jpeg"],
+        accept_multiple_files="directory",
         key="stress_model",
+        help="Select the whole robot folder. For Unitree G1 that is unitree_g1, which contains scene.xml, g1.xml, and assets.",
     )
+    model_files = list(model_files or [])
+    entry_name = None
+    xml_names = model_file_names([uploaded.name for uploaded in model_files])
+    if xml_names:
+        entry_name = st.selectbox(
+            "Model file",
+            options=sorted(xml_names),
+            index=sorted(xml_names).index(preferred_model_name(xml_names)),
+            key="stress_model_file",
+        )
+        st.caption("scene.xml is the file to run. g1.xml and the assets folder stay beside it.")
+    elif model_files:
+        st.error("This folder has no .xml or .urdf file. Select the unitree_g1 folder, not assets alone.")
     controller_file = st.file_uploader(
-        "Controller",
+        "Controller, optional",
         type=["py"],
         key="stress_controller",
+        help="Leave this empty to use the built-in PD. Do not put the assets folder here.",
     )
-    model_path = None
+    st.caption("The controller is optional. Leave it empty and the built-in PD is used.")
     controller_path = None
-    if model_file is not None:
-        suffix = Path(model_file.name).suffix.lower()
-        if suffix not in {".xml", ".urdf"}:
-            suffix = ".xml"
-        model_path = save_uploaded_file(model_file, ROOT / "temp" / f"uploaded_robot{suffix}")
     if controller_file is not None:
         controller_path = save_uploaded_file(
             controller_file, ROOT / "temp" / "uploaded_controller.py"
@@ -1182,10 +1245,15 @@ def render_stress_config() -> None:
         """
     )
     if st.button("🚀 Run Simulation", key="run_simulation", width="stretch"):
-        if model_path is None:
-            st.error("Upload a robot model (.xml or .urdf) before running the simulation.")
+        if not model_files or entry_name is None:
+            st.error("Select the robot folder before running the simulation.")
         else:
             try:
+                model_path = materialize_upload(
+                    model_files,
+                    ROOT / "temp" / "uploaded_robot",
+                    entry_name,
+                )
                 job = enqueue_stress_job(
                     model_path,
                     episodes,

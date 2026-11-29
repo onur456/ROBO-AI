@@ -23,7 +23,13 @@ from dashboard.app import (
     failure_heatmap,
     load_data,
 )
-from dashboard.workspace import estimated_price, run_stress_backend
+from dashboard.workspace import (
+    estimated_price,
+    materialize_upload,
+    preferred_model_name,
+    run_stress_backend,
+    uploaded_relative_path,
+)
 
 
 def _mini_batch() -> dict:
@@ -335,9 +341,45 @@ class DashboardSmokeTest(unittest.TestCase):
                 self.assertFalse(Path(job["report_path"]).is_file())
                 stored = json.loads((job_queue.QUEUE_DIR / f"{job['id']}.json").read_text(encoding="utf-8"))
                 self.assertEqual(stored["state"], "queued")
+                self.assertTrue((Path(job["report_path"]).parent / "robot" / "simple_arm.urdf").is_file())
         finally:
             job_queue.QUEUE_DIR = previous_dir
             job_queue.LOCK_PATH = previous_lock
+
+
+class RobotFolderUploadTest(unittest.TestCase):
+    def test_scene_xml_is_preferred_over_the_robot_file(self) -> None:
+        names = [
+            "unitree_g1/g1.xml",
+            "unitree_g1/scene_mjx.xml",
+            "unitree_g1/scene.xml",
+            "unitree_g1/assets/pelvis.STL",
+        ]
+        self.assertEqual(preferred_model_name(names), "unitree_g1/scene.xml")
+
+    def test_upload_keeps_assets_beside_the_xml(self) -> None:
+        class FakeUpload:
+            def __init__(self, name: str, data: bytes) -> None:
+                self.name = name
+                self._data = data
+
+            def getvalue(self) -> bytes:
+                return self._data
+
+        files = [
+            FakeUpload("unitree_g1/scene.xml", b"<mujoco><include file='g1.xml'/></mujoco>"),
+            FakeUpload("unitree_g1/g1.xml", b"<mujoco/>"),
+            FakeUpload("unitree_g1/assets/pelvis.STL", b"solid"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            entry = materialize_upload(files, Path(folder) / "upload", "unitree_g1/scene.xml")
+            self.assertEqual(entry.name, "scene.xml")
+            self.assertTrue((entry.parent / "g1.xml").is_file())
+            self.assertEqual((entry.parent / "assets" / "pelvis.STL").read_bytes(), b"solid")
+
+    def test_parent_path_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            uploaded_relative_path("../assets/pelvis.STL")
 
 
 if __name__ == "__main__":
