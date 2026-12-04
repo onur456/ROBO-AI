@@ -24,6 +24,17 @@ The stress test writes the main batch to `reports/batch_failures.json`:
 python step3_batch_stress.py --mode quick
 ```
 
+From the repository root, the `roboai` commands use the same job builder without opening the dashboard:
+
+```bash
+python -m roboai init
+python -m roboai validate
+python -m roboai test --config tests/example.yaml
+python -m roboai report <job-id>
+```
+
+On Windows, `roboai.cmd` runs that module. `init` writes `roboai.json` and refuses to replace an existing file unless `--force` is passed. `validate` does not start a simulation. `test` waits for the MuJoCo job by default; `--no-wait` leaves it queued. `report` also reads an existing report file, including older JSON reports.
+
 The dashboard starts with the same command. The report path is filled into the sidebar:
 
 ```bash

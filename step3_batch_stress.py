@@ -3363,17 +3363,36 @@ def split_chunks(
     return [specs[i : i + size] for i in range(0, len(specs), size)]
 
 
-def _run_chunk(payload: dict) -> dict:
-    global SENSOR_NOISE_LEVEL, NOMINAL_FRICTION, SEED
+def apply_chunk_configuration(payload: dict) -> bool:
+    """Copy one chunk payload onto this process. Returns the jitter flag to use.
+
+    A zero force or friction range is applied. Those tuples are real settings,
+    and a worker process does not inherit the parent's globals.
+    ``nominal_baseline`` forces nominal friction, zero sensor noise, zero
+    external force, and no mass or joint perturbation.
+    """
+    global SENSOR_NOISE_LEVEL, NOMINAL_FRICTION, SEED, NOMINAL_BASELINE
     global ACTIVE_FRICTION_RANGE, ACTIVE_FORCE_RANGE
     SENSOR_NOISE_LEVEL = max(0.0, float(payload.get("sensor_noise_level") or 0.0))
     NOMINAL_FRICTION = bool(payload.get("nominal_friction"))
-    if payload.get("friction_range"):
-        ACTIVE_FRICTION_RANGE = tuple(float(v) for v in payload["friction_range"])
-    if payload.get("force_range"):
-        ACTIVE_FORCE_RANGE = tuple(float(v) for v in payload["force_range"])
+    if payload.get("friction_range") is not None:
+        ACTIVE_FRICTION_RANGE = tuple(float(value) for value in payload["friction_range"])
+    if payload.get("force_range") is not None:
+        ACTIVE_FORCE_RANGE = tuple(float(value) for value in payload["force_range"])
     if payload.get("seed") is not None:
         SEED = int(payload["seed"])
+    NOMINAL_BASELINE = bool(payload.get("nominal_baseline", False))
+    jitter = bool(payload.get("jitter", True))
+    if NOMINAL_BASELINE:
+        NOMINAL_FRICTION = True
+        SENSOR_NOISE_LEVEL = 0.0
+        ACTIVE_FORCE_RANGE = (0.0, 0.0)
+        jitter = False
+    return jitter
+
+
+def _run_chunk(payload: dict) -> dict:
+    jitter = apply_chunk_configuration(payload)
     controllers.apply_import_root(payload.get("controller_import_root"))
     if payload.get("config_path"):
         apply_robot_profile(RobotProfile(payload["config_path"]))
@@ -3408,7 +3427,7 @@ def _run_chunk(payload: dict) -> dict:
         bool(payload["keep_windows"]),
         factor=factor,
         controller_name=payload.get("controller") or ACTIVE_CONTROLLER,
-        jitter=bool(payload.get("jitter", True)),
+        jitter=jitter,
     )
 
 
@@ -3510,6 +3529,7 @@ def run_stress_batch_parallel(
             "sensor_noise_level": float(SENSOR_NOISE_LEVEL),
             "nominal_friction": bool(NOMINAL_FRICTION),
             "jitter": bool(jitter),
+            "nominal_baseline": bool(NOMINAL_BASELINE),
             "friction_range": [float(v) for v in ACTIVE_FRICTION_RANGE],
             "force_range": [float(v) for v in ACTIVE_FORCE_RANGE],
             "seed": int(SEED),

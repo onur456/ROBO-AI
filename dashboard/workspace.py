@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from application.job_builder import build_simulation_job
+from application.run_spec import RunSpec
+from application.run_spec import validate_episode_count as _validate_episode_count
 from client_report import client_summary, client_text
 from paired_compare import BETTER, NO_PAIR, NOISE, WORSE, compare_runs
 from step3_batch_stress import SENSOR_NOISE_WHEN_ENABLED, wilson_ci
@@ -1011,57 +1014,7 @@ def _write_upload(uploaded) -> Path:
 
 def enqueue_builtin_go2(*, episodes: int = 1, start_runner: bool = True) -> dict:
     """One real Go2 hold episode from configs/go2.json. The profile is not rebuilt."""
-    import job_queue
-
-    profile_path = ROOT / "configs" / "go2.json"
-    profile = json.loads(profile_path.read_text(encoding="utf-8"))
-    model = Path(str(profile.get("model_path") or ""))
-    if not model.is_file():
-        raise ValueError(f"Built-in Go2 model was not found: {model}")
-    job_id = job_queue.new_job_id()
-    folder = job_queue.job_dir(job_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    report = folder / "report.json"
-    plan = disturbance_plan(False, False)
-    try:
-        job = job_queue.blank_job(
-            job_id=job_id,
-            episodes=int(episodes),
-            argv=simulation_command(
-                profile_path,
-                int(episodes),
-                plan["scenario"],
-                "pd",
-                report,
-                "hold",
-                0.0,
-                bool(plan["nominal_friction"]),
-                job_id,
-            ),
-            report_path=report,
-            progress_path=folder / "progress.json",
-            log_path=folder / "log.txt",
-            label="go2.json",
-            config={
-                "controller": "pd",
-                "controller_version": "pd-1",
-                "mission": "hold",
-                "task": "stance",
-                "episodes": int(episodes),
-                "scenario": plan["scenario"],
-                "nominal_friction": True,
-                "sensor_noise_level": 0.0,
-                "kp": float(profile.get("kp") or 40.0),
-                "kd": float(profile.get("kd") or 3.0),
-                "seed": 42,
-                "model": str(model),
-                "config_path": str(profile_path),
-            },
-        )
-        return job_queue.enqueue_record(job, start_runner=start_runner)
-    except Exception:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
+    return build_simulation_job(RunSpec.builtin_go2(episodes=int(episodes)), start_runner=start_runner)
 
 
 def _rejected_controller(path: Path) -> str | None:
@@ -1117,16 +1070,9 @@ def render_compare_tab() -> None:
 
 def disturbance_plan(test_friction: bool, test_impact: bool) -> dict:
     """Friction and impact are independent. Impact uses the full ±350 N range."""
-    from step3_batch_stress import FRICTION_RANGE, LATERAL_FORCE_RANGE
+    from application.job_builder import disturbance_plan as plan
 
-    friction = bool(test_friction)
-    impact = bool(test_impact)
-    return {
-        "scenario": "default" if impact else "slip_only",
-        "nominal_friction": not friction,
-        "friction_range": None if not friction else tuple(FRICTION_RANGE),
-        "force_range": tuple(LATERAL_FORCE_RANGE) if impact else (0.0, 0.0),
-    }
+    return plan(test_friction, test_impact)
 
 
 def stress_scenario(test_friction: bool, test_impact: bool) -> str:
@@ -1142,20 +1088,7 @@ TASK_LABEL = {"hold": "Hold", "walk": "Walk", "reach": "Reach"}
 
 def validate_episode_count(mode: str, episodes: int) -> int:
     """Reject counts the selected mode cannot submit."""
-    count = int(episodes)
-    if mode == "quick":
-        if 1 <= count <= 20:
-            return count
-        raise ValueError("Quick Test episodes must be from 1 to 20.")
-    if mode == "stress":
-        if 100 <= count <= 5000 and count % 100 == 0:
-            return count
-        raise ValueError("Stress Test episodes must be from 100 to 5000 in steps of 100.")
-    if mode == "custom":
-        if 1 <= count <= 5000:
-            return count
-        raise ValueError("Custom Test episodes must be from 1 to 5000.")
-    raise ValueError(f"Unknown simulation mode: {mode}")
+    return _validate_episode_count(mode, episodes)
 
 
 def simulation_settings(
@@ -1233,74 +1166,35 @@ def write_uploaded_profile(
     sensor_noise_level: float | None = None,
 ) -> Path:
     """Profile JSON the batch runner already understands."""
-    from robot_package import build_package
+    from application.job_builder import write_uploaded_profile as write_profile
 
-    payload = build_package(
+    return write_profile(
         model_path,
+        dest,
         task,
         target_height=target_height,
         ee_tracking_limit_m=ee_tracking_limit_m,
         saturation_frac_limit=saturation_frac_limit,
         kp=kp,
         kd=kd,
+        target_xyz=target_xyz,
+        walk_distance_m=walk_distance_m,
+        sensor_noise_level=sensor_noise_level,
     )
-    if target_xyz is not None:
-        payload["target_xyz"] = [float(value) for value in target_xyz]
-    if walk_distance_m is not None:
-        payload["walk_distance_m"] = float(walk_distance_m)
-    if sensor_noise_level is not None:
-        payload["sensor_noise_level"] = float(sensor_noise_level)
-    if ee_tracking_limit_m is not None:
-        payload["tolerance_m"] = float(ee_tracking_limit_m)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return dest
 
 
 def controller_version_from_source(controller_path: Path) -> str:
     """A version string written in the file. Anything else is unknown."""
-    try:
-        tree = ast.parse(controller_path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError):
-        return "unknown"
-    for node in tree.body:
-        if not isinstance(node, ast.ClassDef):
-            continue
-        methods = {item.name for item in node.body if isinstance(item, ast.FunctionDef)}
-        if "act" not in methods:
-            continue
-        for item in node.body:
-            target = None
-            value = None
-            if isinstance(item, ast.Assign) and len(item.targets) == 1:
-                target = item.targets[0]
-                value = item.value
-            elif isinstance(item, ast.AnnAssign):
-                target = item.target
-                value = item.value
-            if not isinstance(target, ast.Name) or target.id != "version":
-                continue
-            if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.strip():
-                return value.value.strip()
-    return "unknown"
+    from application.job_builder import controller_version_from_source as version_of
+
+    return version_of(controller_path)
 
 
 def controller_spec_for(controller_path: Path) -> str:
     """``file.py:Name`` for a class with act() or a compute() function."""
-    try:
-        tree = ast.parse(controller_path.read_text(encoding="utf-8"))
-    except SyntaxError as exc:
-        raise ValueError(f"Controller file is not valid Python: {exc}") from exc
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            methods = {item.name for item in node.body if isinstance(item, ast.FunctionDef)}
-            if "act" in methods:
-                return f"{controller_path.resolve()}:{node.name}"
-        if isinstance(node, ast.FunctionDef) and node.name == "compute":
-            return f"{controller_path.resolve()}:compute"
-    raise ValueError(
-        "Controller file needs a class with act() or a function named compute()."
-    )
+    from application.job_builder import controller_spec_for as spec_for
+
+    return spec_for(controller_path)
 
 
 def simulation_command(
@@ -1314,36 +1208,23 @@ def simulation_command(
     nominal_friction: bool = False,
     job_id: str | None = None,
     nominal_baseline: bool = False,
+    seed: int = 42,
 ) -> list[str]:
-    command = [
-        sys.executable,
-        str(ROOT / "step3_batch_stress.py"),
-        "--mode",
-        "quick",
-        "--config",
-        str(config_path),
-        "--episodes",
-        str(int(episodes)),
-        "--scenario",
+    from application.job_builder import simulation_command as command_for
+
+    return command_for(
+        config_path,
+        episodes,
         scenario,
-        "--controller",
         controller,
-        "--task",
+        report_path,
         mission,
-        "--sensor-noise",
-        str(float(sensor_noise_level)),
-        "--report",
-        str(report_path),
-        "--seed",
-        "42",
-    ]
-    if nominal_friction or nominal_baseline:
-        command.append("--nominal-friction")
-    if nominal_baseline:
-        command.append("--nominal-baseline")
-    if job_id:
-        command.extend(["--job-id", str(job_id)])
-    return command
+        sensor_noise_level,
+        nominal_friction,
+        job_id,
+        nominal_baseline,
+        seed,
+    )
 
 
 def process_error_text(result: subprocess.CompletedProcess[str]) -> str:
@@ -1452,11 +1333,9 @@ def materialize_upload(files, dest: Path, entry_name: str | None = None) -> Path
 
 
 def builtin_controller_version(name: str, kp: float | None, kd: float | None) -> str:
-    from controllers import controller_version_of, make_controller
+    from application.job_builder import builtin_controller_version as version_of
 
-    policy = make_controller(name, 40.0 if kp is None else float(kp), 3.0 if kd is None else float(kd))
-    version = controller_version_of(policy)
-    return version if version != "unknown" else "unknown"
+    return version_of(name, kp, kd)
 
 
 def model_choices(folder: Path) -> list[str]:
@@ -1628,98 +1507,31 @@ def enqueue_stress_job(
     sensor_noise_level: float = 0.0,
     nominal_baseline: bool = False,
     start_runner: bool = True,
+    workflow: str = "custom",
 ) -> dict:
     """Validate the package, then leave a queued job. The page does not wait for MuJoCo."""
-    from robot_package import validate_profile
-    from robot_profile import RobotProfile
-
-    import job_queue
-    from controller_policy import controller_is_trusted
-
-    if controller_path is not None:
-        chosen = controller_spec_for(Path(controller_path))
-        allowed, reason = controller_is_trusted(chosen)
-        if not allowed:
-            raise ValueError(reason)
-        controller_version = controller_version_from_source(Path(controller_path))
-    else:
-        chosen = str(controller_name or "pd")
-        allowed, reason = controller_is_trusted(chosen)
-        if not allowed:
-            raise ValueError(reason)
-        controller_version = builtin_controller_version(chosen, kp, kd)
-
-    job_id = job_queue.new_job_id()
-    folder = job_queue.job_dir(job_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    try:
-        source = Path(model_path).resolve()
-        robot_root = source.parent
-        robot_dest = folder / "robot"
-        shutil.copytree(robot_root, robot_dest)
-        model_copy = robot_dest / source.name
-        controller_copy = None
-        if controller_path is not None:
-            controller_copy = folder / Path(controller_path).name
-            shutil.copy2(controller_path, controller_copy)
-        profile_path = write_uploaded_profile(
-            model_copy,
-            folder / "profile.json",
-            task,
-            target_height=target_height,
-            ee_tracking_limit_m=ee_tracking_limit_m,
-            saturation_frac_limit=saturation_frac_limit,
-            kp=kp,
-            kd=kd,
-            target_xyz=target_xyz,
-            walk_distance_m=walk_distance_m,
-            sensor_noise_level=sensor_noise_level,
-        )
-        validate_profile(RobotProfile(profile_path))
-        report = folder / "report.json"
-        plan = disturbance_plan(test_friction, test_impact)
-        job = job_queue.blank_job(
-            job_id=job_id,
-            episodes=episodes,
-            argv=simulation_command(
-                profile_path,
-                episodes,
-                plan["scenario"],
-                chosen,
-                report,
-                mission,
-                sensor_noise_level,
-                bool(plan["nominal_friction"]) or bool(nominal_baseline),
-                job_id,
-                bool(nominal_baseline),
-            ),
-            report_path=report,
-            progress_path=folder / "progress.json",
-            log_path=folder / "log.txt",
-            label=Path(model_path).name,
-            config={
-                "controller": chosen,
-                "controller_file": None if controller_copy is None else str(controller_copy),
-                "controller_version": controller_version,
-                "mission": mission,
-                "task": task,
-                "episodes": int(episodes),
-                "scenario": plan["scenario"],
-                "nominal_friction": bool(plan["nominal_friction"]),
-                "sensor_noise_level": 0.0 if nominal_baseline else float(sensor_noise_level),
-                "nominal_baseline": bool(nominal_baseline),
-                "kp": None if kp is None else float(kp),
-                "kd": None if kd is None else float(kd),
-                "seed": 42,
-                "model": str(model_copy),
-                "target_xyz": target_xyz,
-                "walk_distance_m": walk_distance_m,
-            },
-        )
-        return job_queue.enqueue_record(job, start_runner=start_runner)
-    except Exception:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
+    spec = RunSpec(
+        workflow=workflow,
+        model_path=str(model_path),
+        controller=str(controller_name or "pd"),
+        controller_path=None if controller_path is None else str(controller_path),
+        episodes=int(episodes),
+        seed=42,
+        mission=mission,
+        profile_task=task,
+        kp=kp,
+        kd=kd,
+        test_friction=bool(test_friction),
+        test_impact=bool(test_impact),
+        sensor_noise_level=float(sensor_noise_level),
+        nominal_baseline=bool(nominal_baseline),
+        target_height=target_height,
+        ee_tracking_limit_m=ee_tracking_limit_m,
+        saturation_frac_limit=saturation_frac_limit,
+        target_xyz=target_xyz,
+        walk_distance_m=walk_distance_m,
+    )
+    return build_simulation_job(spec, start_runner=start_runner)
 
 
 def estimated_price(episodes: int) -> float:
@@ -2027,21 +1839,28 @@ def render_simulation_testing() -> None:
                     bool(test_impact),
                 )
                 count = validate_episode_count(str(mode), episodes)
-                job = enqueue_stress_job(
-                    model_path,
-                    count,
-                    controller_path=None,
-                    mission=fields["mission"],
-                    task=fields["task"],
-                    kp=kp,
-                    kd=kd,
+                spec = RunSpec(
+                    workflow=str(mode),
+                    model_path=str(model_path),
+                    simulator="mujoco",
+                    controller=str(settings["controller_name"]),
+                    episodes=int(count),
+                    seed=42,
+                    mission=str(fields["mission"]),
+                    profile_task=fields["task"],
+                    kp=float(kp),
+                    kd=float(kd),
+                    test_friction=bool(settings["test_friction"]),
+                    test_impact=bool(settings["test_impact"]),
+                    sensor_noise_level=float(settings["sensor_noise_level"]),
+                    nominal_baseline=bool(settings["nominal_baseline"]),
                     target_height=fields["target_height"],
                     ee_tracking_limit_m=fields["ee_tracking_limit_m"],
                     saturation_frac_limit=fields["saturation_frac_limit"],
                     target_xyz=fields["target_xyz"],
                     walk_distance_m=fields["walk_distance_m"],
-                    **settings,
                 )
+                job = build_simulation_job(spec)
             except (OSError, ValueError) as exc:
                 st.error(str(exc))
             else:
@@ -2049,7 +1868,7 @@ def render_simulation_testing() -> None:
     st.caption("Built-in Go2 uses configs/go2.json. One hold episode, nominal friction, no impact.")
     if st.button("Run Built-in Go2", key="sim_builtin_go2"):
         try:
-            job = enqueue_builtin_go2(episodes=1)
+            job = build_simulation_job(RunSpec.builtin_go2(episodes=1))
         except (OSError, ValueError) as exc:
             st.error(str(exc))
         else:
