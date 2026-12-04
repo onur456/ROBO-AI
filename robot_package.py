@@ -175,7 +175,9 @@ def _stance_height(model: mujoco.MjModel, explicit: float | None, floating: bool
     if not floating:
         return None
     if int(model.nkey) > 0 and int(model.nq) > 2:
-        height = float(model.key_qpos[2])
+        qpos = model.key_qpos
+        # MuJoCo stores one row per keyframe. A 2-D array is (nkey, nq).
+        height = float(qpos[0, 2] if getattr(qpos, "ndim", 1) == 2 else qpos[2])
         if height > 1e-6:
             return height
     data = mujoco.MjData(model)

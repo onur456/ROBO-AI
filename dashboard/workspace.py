@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -24,12 +23,21 @@ if str(ROOT) not in sys.path:
 
 from client_report import client_summary, client_text
 from paired_compare import BETTER, NO_PAIR, NOISE, WORSE, compare_runs
-from step3_batch_stress import wilson_ci
+from step3_batch_stress import SENSOR_NOISE_WHEN_ENABLED, wilson_ci
+from tasks import outcome_case
 
 DEFAULT_PATH = "reports/batch_failures.json"
 FILTER_ALL = "All"
 FILTER_FAILED = "Failed only"
 FILTER_SURVIVED = "Survived only"
+OUTCOME_ORDER = ("success", "task_only", "safety_only", "both")
+OUTCOME_LABEL = {
+    "success": "Task Success",
+    "task_only": "Task Failure",
+    "safety_only": "Safety Failure",
+    "both": "Both Task and Safety Failure",
+}
+LABEL_TO_OUTCOME = {label: key for key, label in OUTCOME_LABEL.items()}
 DIRECTION_EN = {
     WORSE: "Significant increase in failures",
     BETTER: "Significant decrease in failures",
@@ -41,7 +49,9 @@ BATCH_COLUMNS_EN = {
     "level_label": "Level",
     "episode": "Episode",
     "seed": "Seed",
-    "failed": "Failed",
+    "failed": "Safety flag",
+    "outcome": "Outcome",
+    "controller_version": "Controller version",
     "fail_fall": "Fall",
     "fail_stance_loss": "Stance loss",
     "fail_reason": "Failure reason",
@@ -52,6 +62,10 @@ BATCH_COLUMNS_EN = {
     "kd": "kd",
     "friction": "Friction",
     "lateral_force": "Lateral force",
+    "applied_lateral_force": "Applied lateral force",
+    "mass_scale": "Torso mass scale",
+    "sensor_noise_level": "Sensor noise",
+    "joint_jitter_rms": "Joint perturbation rms",
 }
 TABLE_FRONT = [
     "param_id",
@@ -59,11 +73,17 @@ TABLE_FRONT = [
     "episode",
     "seed",
     "failed",
+    "outcome",
+    "controller_version",
     "fail_fall",
     "fail_stance_loss",
     "fail_reason",
     "friction",
     "lateral_force",
+    "applied_lateral_force",
+    "mass_scale",
+    "sensor_noise_level",
+    "joint_jitter_rms",
     "scenario",
     "pd",
     "controller",
@@ -87,6 +107,25 @@ def cli_report_path() -> str:
     parser.add_argument("--report", default=DEFAULT_PATH)
     args, _unknown = parser.parse_known_args()
     return str(args.report)
+
+
+def opening_report(record: dict | None, fallback: str) -> tuple[str | None, str | None]:
+    """Path to open, or an error that must not be replaced with another report."""
+    if record is None:
+        return fallback, None
+    if record.get("load_error"):
+        return None, str(record["load_error"])
+    path = record.get("report_path")
+    if not path:
+        return None, "The last completed job has no report path."
+    return str(path), None
+
+
+def experiment_caption(record: dict) -> str:
+    when = record.get("finished_at") or "unknown time"
+    job_id = record.get("id") or "unknown id"
+    path = record.get("report_path") or ""
+    return f"Experiment {job_id} · {when} · {path}"
 
 
 def resolve_path(filepath: str) -> Path:
@@ -153,8 +192,19 @@ def _ensure_dashboard_columns(
     for column, value in (
         ("pd", payload.get("pd") or payload.get("mode")),
         ("controller", payload.get("controller") or "pd"),
+        ("controller_version", payload.get("controller_version") or "unknown"),
+        ("simulator", payload.get("simulator")),
+        ("robot_model", payload.get("robot_model")),
         ("kp", payload.get("kp")),
         ("kd", payload.get("kd")),
+        ("mission", payload.get("mission")),
+        ("config_path", payload.get("config_path")),
+        ("job_id", payload.get("job_id")),
+        ("run_seed", payload.get("seed")),
+        ("sensor_noise_level", payload.get("sensor_noise_level")),
+        ("nominal_friction", (payload.get("friction_configuration") or {}).get("nominal")),
+        ("tolerance_m", payload.get("tolerance_m")),
+        ("walk_distance_m", payload.get("walk_distance_m")),
     ):
         if column not in frame.columns:
             frame[column] = value
@@ -233,7 +283,7 @@ def _load_data_cached(filepath: str, _mtime_ns: int) -> pd.DataFrame:
     if not frames:
         return pd.DataFrame(columns=["param_id", "level_label", *OUTCOME_COLUMNS])
     if len(frames) == 1:
-        return _order_columns(frames[0])
+        return attach_outcomes(_order_columns(frames[0]))
     columns: list[str] = []
     for part in frames:
         for column in part.columns:
@@ -247,7 +297,48 @@ def _load_data_cached(filepath: str, _mtime_ns: int) -> pd.DataFrame:
             for column in missing:
                 part[column] = None
         aligned.append(part)
-    return _order_columns(pd.concat(aligned, ignore_index=True))
+    return attach_outcomes(_order_columns(pd.concat(aligned, ignore_index=True)))
+
+
+def _known_bool(value) -> bool | None:
+    if isinstance(value, (list, dict, tuple)):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return bool(value)
+
+
+def outcome_of_record(record: dict) -> str | None:
+    """Episode label. Legacy rows that only have `failed` stay unclassified."""
+    outcome = record.get("outcome")
+    if isinstance(outcome, str) and outcome in OUTCOME_LABEL:
+        return outcome
+    task = _known_bool(record.get("task_success"))
+    safety = _known_bool(record.get("safety_failure"))
+    if task is None or safety is None:
+        return None
+    return outcome_case(task, safety)
+
+
+def attach_outcomes(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    frame = frame.copy()
+    frame["outcome"] = [outcome_of_record(row.to_dict()) for _, row in frame.iterrows()]
+    return frame
+
+
+def outcome_totals(frame: pd.DataFrame) -> dict[str, int]:
+    counts = {key: 0 for key in OUTCOME_ORDER}
+    if frame.empty or "outcome" not in frame.columns:
+        return counts
+    for value in frame["outcome"]:
+        if value in counts:
+            counts[value] += 1
+    return counts
 
 
 def apply_filters(
@@ -259,7 +350,10 @@ def apply_filters(
         frame = frame.copy()
         frame["param_id"] = "quick_run"
     filtered = frame[frame["param_id"].astype(str).isin([str(item) for item in param_ids])]
-    if failed_mode == FILTER_FAILED:
+    chosen = LABEL_TO_OUTCOME.get(failed_mode, failed_mode if failed_mode in OUTCOME_LABEL else None)
+    if chosen is not None and "outcome" in filtered.columns:
+        filtered = filtered[filtered["outcome"] == chosen]
+    elif failed_mode == FILTER_FAILED:
         filtered = filtered[filtered["failed"] == True]  # noqa: E712
     elif failed_mode == FILTER_SURVIVED:
         filtered = filtered[filtered["failed"] == False]  # noqa: E712
@@ -287,12 +381,24 @@ def failure_by_param(frame: pd.DataFrame) -> pd.DataFrame:
 
 def render_metrics(frame: pd.DataFrame, note: str | None = None) -> None:
     total = int(len(frame))
-    fails = int(frame["failed"].fillna(False).sum()) if total and "failed" in frame.columns else 0
-    rate, interval = failure_rate_label(fails, total)
-    episodes, fallen, rate_col = st.columns(3)
-    episodes.metric("Episodes", f"{total}")
-    fallen.metric("Failed", f"{fails}")
-    rate_col.metric("Failure Rate", rate, delta=interval, delta_color="off")
+    counts = outcome_totals(frame)
+    classified = sum(counts.values())
+    if classified:
+        columns = st.columns(4)
+        for column, key in zip(columns, OUTCOME_ORDER):
+            column.metric(OUTCOME_LABEL[key], f"{counts[key]}")
+        st.caption(
+            f"{classified} of {total} episodes have an outcome. "
+            "Task Success, Task Failure, Safety Failure, and Both are separate."
+        )
+    else:
+        fails = int(frame["failed"].fillna(False).sum()) if total and "failed" in frame.columns else 0
+        rate, interval = failure_rate_label(fails, total)
+        episodes, fallen, rate_col = st.columns(3)
+        episodes.metric("Episodes", f"{total}")
+        fallen.metric("Safety flag", f"{fails}")
+        rate_col.metric("Safety flag rate", rate, delta=interval, delta_color="off")
+        st.caption("This report has no task outcome. The safety flag is the stored failed field.")
     if note:
         st.caption(note)
 
@@ -318,24 +424,76 @@ def render_param_chart(frame: pd.DataFrame) -> None:
     st.plotly_chart(figure, use_container_width=True)
 
 
+def _safety_flag(frame: pd.DataFrame) -> pd.Series:
+    """Safety failure. Rows without an outcome keep the legacy failed flag."""
+    if "outcome" not in frame.columns or not frame["outcome"].notna().any():
+        if "failed" not in frame.columns:
+            return pd.Series(False, index=frame.index)
+        return frame["failed"].fillna(False).astype(bool)
+    known = frame["outcome"].notna()
+    safety = frame["outcome"].isin(["safety_only", "both"])
+    if "failed" in frame.columns:
+        safety = safety.where(known, frame["failed"].fillna(False).astype(bool))
+    return safety.astype(bool)
+
+
 def failure_heatmap(frame: pd.DataFrame) -> pd.DataFrame:
-    if frame.empty or "param_id" not in frame.columns or "failed" not in frame.columns:
+    if frame.empty or "param_id" not in frame.columns:
         return pd.DataFrame()
-    plot_frame = frame
+    if "failed" not in frame.columns and "outcome" not in frame.columns:
+        return pd.DataFrame()
+    plot_frame = frame.copy()
+    plot_frame["safety_flag"] = _safety_flag(plot_frame)
     if "level_label" not in plot_frame.columns:
-        plot_frame = plot_frame.copy()
         plot_frame["level_label"] = plot_frame["scenario"] if "scenario" in plot_frame.columns else ""
     rates = plot_frame.pivot_table(
         index="param_id",
         columns="level_label",
-        values="failed",
+        values="safety_flag",
         aggfunc="mean",
     )
     return rates * 100.0
 
 
+def outcome_chart_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty or "outcome" not in frame.columns or not frame["outcome"].notna().any():
+        return pd.DataFrame(columns=["Parameter", "Outcome", "Episodes"])
+    rows: list[dict] = []
+    grouped = frame.dropna(subset=["outcome"]).groupby(["param_id", "outcome"], as_index=False).size()
+    for record in grouped.to_dict("records"):
+        key = record["outcome"]
+        if key not in OUTCOME_LABEL:
+            continue
+        rows.append(
+            {
+                "Parameter": str(record["param_id"]),
+                "Outcome": OUTCOME_LABEL[key],
+                "Episodes": int(record["size"]),
+            }
+        )
+    return pd.DataFrame(rows, columns=["Parameter", "Outcome", "Episodes"])
+
+
+def render_outcome_chart(frame: pd.DataFrame) -> None:
+    summary = outcome_chart_frame(frame)
+    if summary.empty:
+        render_param_chart(frame)
+        return
+    st.subheader("Outcomes by parameter")
+    figure = px.bar(
+        summary,
+        x="Episodes",
+        y="Parameter",
+        color="Outcome",
+        orientation="h",
+        category_orders={"Outcome": [OUTCOME_LABEL[key] for key in OUTCOME_ORDER]},
+    )
+    figure.update_layout(margin=dict(l=0, r=0, t=10, b=0), barmode="stack")
+    st.plotly_chart(figure, use_container_width=True)
+
+
 def render_heatmap(frame: pd.DataFrame) -> None:
-    st.subheader("Failure heatmap by parameter level")
+    st.subheader("Safety failure by parameter level")
     table = failure_heatmap(frame)
     if table.empty:
         st.info("No rows for the heatmap.")
@@ -346,7 +504,7 @@ def render_heatmap(frame: pd.DataFrame) -> None:
         zmin=0,
         zmax=100,
         aspect="auto",
-        labels={"color": "Failure Rate, %", "x": "Level", "y": "Parameter"},
+        labels={"color": "Safety failure, %", "x": "Level", "y": "Parameter"},
     )
     figure.update_layout(
         margin=dict(l=0, r=0, t=10, b=0),
@@ -399,24 +557,48 @@ def episode_label(row: pd.Series) -> str:
     )
 
 
-def reproduce_command(row: pd.Series) -> str:
-    """Command built from flags that step3 argparse actually accepts.
+def _command_token(value) -> str:
+    text = str(value)
+    if any(character.isspace() for character in text):
+        return '"' + text.replace('"', "") + '"'
+    return text
 
-    There is no --seed flag: the episode seed is 42 * 1000003 + episode number,
-    and the episode number is selected with --episodes.
-    """
+
+def reproduce_command(row: pd.Series) -> str:
+    """Replay this episode with the run seed, task, config, and controller."""
     scenario = row.get("scenario") or "nominal"
     pd_name = row.get("pd") or "baseline"
     controller = row.get("controller") or "pd"
     episode = int(row["episode"])
-    seed = int(row["seed"])
-    report = f"reports/repro_seed_{seed}_{row['param_id']}.json"
-    return (
-        "python step3_batch_stress.py "
-        f"--mode ofat --scenario {scenario} --pd {pd_name} "
-        f"--controller {controller} --episodes {episode} "
-        f"--report {report}"
-    )
+    run_seed = row.get("run_seed")
+    if run_seed is None or (isinstance(run_seed, float) and math.isnan(run_seed)):
+        run_seed = 42
+    mission = row.get("mission") or "hold"
+    config = row.get("config_path") or "configs/go2.json"
+    noise = row.get("sensor_noise_level")
+    if noise is None or (isinstance(noise, float) and math.isnan(noise)):
+        noise = 0.0
+    nominal = row.get("nominal_friction")
+    nominal_on = bool(nominal) if nominal is not None and not (
+        isinstance(nominal, float) and math.isnan(nominal)
+    ) else False
+    report = f"reports/repro_seed_{int(row['seed'])}_{row['param_id']}.json"
+    parts = [
+        "python step3_batch_stress.py",
+        "--mode quick",
+        f"--config {_command_token(config)}",
+        f"--task {mission}",
+        f"--controller {_command_token(controller)}",
+        f"--seed {int(run_seed)}",
+        f"--episodes {episode}",
+        f"--scenario {scenario}",
+        f"--pd {pd_name}",
+        f"--sensor-noise {float(noise)}",
+    ]
+    if nominal_on:
+        parts.append("--nominal-friction")
+    parts.append(f"--report {report}")
+    return " ".join(parts)
 
 
 def render_episode(frame: pd.DataFrame) -> None:
@@ -440,9 +622,8 @@ def render_episode(frame: pd.DataFrame) -> None:
     command = reproduce_command(row)
     st.code(command, language="bash")
     st.caption(
-        "step3 has no --seed flag. This seed comes from the episode number. "
+        "The episode seed is run seed times 1000003 plus the episode number. "
         "--episodes runs episodes 1..N and includes the selected number. "
-        "ofat on nominal also runs moderate. "
         "--report writes a separate file and does not touch batch_failures.json."
     )
     file_name = f"episode_{int(row['seed'])}_{row['param_id']}.json"
@@ -454,6 +635,88 @@ def render_episode(frame: pd.DataFrame) -> None:
     )
 
 
+def job_state(job: dict) -> str:
+    """Current names, with the previous done/error spellings accepted."""
+    state = str(job.get("state") or "")
+    return {"done": "completed", "error": "failed"}.get(state, state)
+
+
+def _fmt_rate(value) -> str:
+    if value is None:
+        return "n/a"
+    try:
+        return f"{float(value) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def render_domain_panel(path: Path) -> None:
+    """Sampled conditions stored on a report. Historical reports stay unchanged."""
+    try:
+        payload = _load_json(path)
+    except (OSError, json.JSONDecodeError):
+        return
+    analysis = payload.get("domain_analysis")
+    if not isinstance(analysis, dict):
+        return
+    st.markdown("**Sampled conditions**")
+    impact = (payload.get("model_capabilities") or {}).get("external_impact") or {}
+    if impact and impact.get("supported") is False:
+        st.warning(str(impact.get("reason") or "External impact is not applied on this model."))
+    st.caption(str(analysis.get("note") or ""))
+    for warning in (analysis.get("warnings") or [])[:4]:
+        st.warning(str(warning))
+    example = analysis.get("example_episode") or {}
+    rows = []
+    for parameter in example.get("parameters") or []:
+        if not isinstance(parameter, dict):
+            continue
+        sampled = parameter.get("sampled")
+        applied = parameter.get("applied")
+        if isinstance(sampled, list):
+            sampled = "vector"
+        elif sampled is not None:
+            sampled = str(sampled)
+        if isinstance(applied, list):
+            applied = "vector"
+        elif applied is not None:
+            applied = str(applied)
+        rows.append({
+            "Parameter": parameter.get("name"),
+            "Status": parameter.get("status") or ("applied" if parameter.get("enabled") else "disabled"),
+            "Sampled": sampled,
+            "Applied": applied,
+            "Units": parameter.get("units"),
+            "Why": parameter.get("note") or "",
+        })
+    if rows:
+        st.dataframe(rows, width="stretch", hide_index=True)
+    range_rows = []
+    for row in analysis.get("ranges") or []:
+        if not isinstance(row, dict):
+            continue
+        range_rows.append({
+            "Parameter": row.get("parameter"),
+            "Minimum": row.get("minimum"),
+            "Maximum": row.get("maximum"),
+            "Episodes": row.get("n"),
+            "Success": _fmt_rate(row.get("success_rate")),
+            "Task failure": _fmt_rate(row.get("task_failure_rate")),
+            "Safety failure": _fmt_rate(row.get("safety_failure_rate")),
+        })
+    if range_rows:
+        st.dataframe(range_rows, width="stretch", hide_index=True)
+    for combo in (analysis.get("combinations") or [])[:4]:
+        if not isinstance(combo, dict):
+            continue
+        names = " and ".join(str(name) for name in combo.get("parameters") or [])
+        st.caption(
+            f"{combo.get('wording')}: {names}. "
+            f"Safety failure {_fmt_rate(combo.get('safety_failure_rate'))} "
+            f"over {combo.get('n')} episodes. Not a proven root cause."
+        )
+
+
 def render_queue_compare() -> None:
     """McNemar and Holm on two finished queue reports. The math stays in paired_compare."""
     import job_queue
@@ -461,7 +724,7 @@ def render_queue_compare() -> None:
     done = [
         job
         for job in job_queue.list_jobs()
-        if job.get("state") == "done" and Path(str(job.get("report_path") or "")).is_file()
+        if job_state(job) == "completed" and Path(str(job.get("report_path") or "")).is_file()
     ]
     st.markdown("**Compare two finished runs**")
     if len(done) < 2:
@@ -497,6 +760,22 @@ def render_queue_compare() -> None:
         shown.append(note)
         st.warning(display_warning(note))
     table = comparison_table(result)
+    from domain_randomization import compare_experiments
+
+    domain_compare = compare_experiments(
+        _load_json(Path(options[choice_a]["report_path"])),
+        _load_json(Path(options[choice_b]["report_path"])),
+    )
+    st.caption(domain_compare["note"])
+    for warning in domain_compare.get("warnings") or []:
+        st.warning(warning)
+    rates = (
+        f"Episodes {domain_compare['episodes']['a']} and {domain_compare['episodes']['b']}. "
+        f"Success { _fmt_rate(domain_compare['success_rate']['a']) } and { _fmt_rate(domain_compare['success_rate']['b']) }. "
+        f"Task failure { _fmt_rate(domain_compare['task_failure_rate']['a']) } and { _fmt_rate(domain_compare['task_failure_rate']['b']) }. "
+        f"Safety failure { _fmt_rate(domain_compare['safety_failure_rate']['a']) } and { _fmt_rate(domain_compare['safety_failure_rate']['b']) }."
+    )
+    st.caption(rates)
     if table.empty:
         st.info("No comparable levels.")
         return
@@ -510,6 +789,14 @@ def render_client_report(summary_frame: pd.DataFrame, episode_frame: pd.DataFram
     summary = client_summary(records)
     with st.container(border=True):
         st.write(client_text(summary))
+        counts = outcome_totals(summary_frame)
+        if sum(counts.values()):
+            st.caption(
+                f"{OUTCOME_LABEL['success']} {counts['success']}. "
+                f"{OUTCOME_LABEL['task_only']} {counts['task_only']}. "
+                f"{OUTCOME_LABEL['safety_only']} {counts['safety_only']}. "
+                f"{OUTCOME_LABEL['both']} {counts['both']}."
+            )
         example = summary.get("example") or {}
         if example.get("episode") is not None and example.get("seed") is not None:
             st.code(reproduce_command(pd.Series(example)), language="bash")
@@ -533,24 +820,43 @@ def render_client_report(summary_frame: pd.DataFrame, episode_frame: pd.DataFram
 
 
 def render_batch_tab() -> None:
+    import job_queue
+
+    record = job_queue.latest_completed_job()
     queued_report = st.session_state.pop("queue_report_path", None)
-    if st.session_state.pop("batch_refresh", False):
-        st.session_state["batch_json_path"] = "reports/batch_failures.json"
+    if st.session_state.pop("batch_refresh", False) and record and not record.get("load_error"):
+        st.session_state["batch_json_path"] = record["report_path"]
         st.session_state.pop("batch_params", None)
     if queued_report:
         st.session_state["batch_json_path"] = queued_report
         st.session_state.pop("batch_params", None)
+    elif "batch_json_path" not in st.session_state:
+        choice, error = opening_report(record, cli_report_path())
+        if error:
+            st.error(error)
+            if record:
+                st.caption(experiment_caption(record))
+            return
+        st.session_state["batch_json_path"] = choice
     filepath = st.sidebar.text_input(
         "JSON path",
         value=cli_report_path(),
         key="batch_json_path",
     )
+    if record and str(record.get("report_path") or "") == str(filepath):
+        st.sidebar.caption(experiment_caption(record))
     path = resolve_path(filepath)
     if not path.is_file():
         st.error(f"File not found: {path}")
         return
 
-    frame = load_data(filepath)
+    try:
+        frame = load_data(filepath)
+    except (OSError, json.JSONDecodeError) as exc:
+        st.error(f"Could not load {path}: {exc}")
+        return
+    if record and str(record.get("report_path") or "") == str(filepath):
+        st.caption(experiment_caption(record))
     if "param_id" not in frame.columns:
         frame = frame.copy()
         frame["param_id"] = "quick_run"
@@ -562,8 +868,8 @@ def render_batch_tab() -> None:
         key="batch_params",
     )
     failed_mode = st.sidebar.selectbox(
-        "Outcome (failed)",
-        options=(FILTER_ALL, FILTER_FAILED, FILTER_SURVIVED),
+        "Outcome",
+        options=(FILTER_ALL, *[OUTCOME_LABEL[key] for key in OUTCOME_ORDER]),
         filter_mode=None,
     )
 
@@ -580,13 +886,15 @@ def render_batch_tab() -> None:
         )
     else:
         render_metrics(filtered)
+    render_domain_panel(path)
     render_client_report(by_param, filtered)
-    render_param_chart(by_param)
+    render_outcome_chart(by_param)
     render_heatmap(by_param)
     render_episode(filtered)
     st.caption(f"{len(filtered)} of {len(frame)} episodes")
     shown = _order_columns(filtered)
-    st.dataframe(shown.rename(columns=BATCH_COLUMNS_EN), use_container_width=True)
+    visible = shown.drop(columns=[column for column in ("domain",) if column in shown.columns])
+    st.dataframe(visible.rename(columns=BATCH_COLUMNS_EN), use_container_width=True)
 
 
 def _load_json(path: Path):
@@ -701,48 +1009,75 @@ def _write_upload(uploaded) -> Path:
     return path
 
 
-def render_upload_tab() -> None:
-    st.subheader("Upload & Run")
-    model_file = st.file_uploader(
-        "Robot model (XML or URDF)",
-        type=["xml", "urdf"],
-        key="upload_model",
-    )
-    controller_file = st.file_uploader(
-        "Controller (Python)",
-        type=["py"],
-        key="upload_controller",
-    )
-    episodes = int(
-        st.slider("Simulations", min_value=10, max_value=1000, value=100, step=10)
-    )
-    if controller_file is not None:
-        st.caption(f"Controller file: {controller_file.name}")
+def enqueue_builtin_go2(*, episodes: int = 1, start_runner: bool = True) -> dict:
+    """One real Go2 hold episode from configs/go2.json. The profile is not rebuilt."""
+    import job_queue
 
-    generated = None
-    if model_file is not None:
-        try:
-            generated = auto_generate_config(_write_upload(model_file))
-        except (OSError, ET.ParseError) as exc:
-            st.error(f"Could not read the model: {exc}")
-        else:
-            st.caption("Detected joints")
-            st.json(generated)
-
-    if st.button("Run Stress Test"):
-        if model_file is None or generated is None:
-            st.warning("Upload an XML or URDF model before running the test.")
-            return
-        bar = st.progress(0, text="Running stress test...")
-        steps = 50
-        for step in range(steps):
-            time.sleep(5 / steps)
-            bar.progress((step + 1) / steps, text="Running stress test...")
-        bar.empty()
-        st.success(
-            f"Test complete. Simulated {episodes} episodes. "
-            "Check the Batch Analysis tab for results"
+    profile_path = ROOT / "configs" / "go2.json"
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    model = Path(str(profile.get("model_path") or ""))
+    if not model.is_file():
+        raise ValueError(f"Built-in Go2 model was not found: {model}")
+    job_id = job_queue.new_job_id()
+    folder = job_queue.job_dir(job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    report = folder / "report.json"
+    plan = disturbance_plan(False, False)
+    try:
+        job = job_queue.blank_job(
+            job_id=job_id,
+            episodes=int(episodes),
+            argv=simulation_command(
+                profile_path,
+                int(episodes),
+                plan["scenario"],
+                "pd",
+                report,
+                "hold",
+                0.0,
+                bool(plan["nominal_friction"]),
+                job_id,
+            ),
+            report_path=report,
+            progress_path=folder / "progress.json",
+            log_path=folder / "log.txt",
+            label="go2.json",
+            config={
+                "controller": "pd",
+                "controller_version": "pd-1",
+                "mission": "hold",
+                "task": "stance",
+                "episodes": int(episodes),
+                "scenario": plan["scenario"],
+                "nominal_friction": True,
+                "sensor_noise_level": 0.0,
+                "kp": float(profile.get("kp") or 40.0),
+                "kd": float(profile.get("kd") or 3.0),
+                "seed": 42,
+                "model": str(model),
+                "config_path": str(profile_path),
+            },
         )
+        return job_queue.enqueue_record(job, start_runner=start_runner)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def _rejected_controller(path: Path) -> str | None:
+    """Validate the interface, then refuse any file the queue is not allowed to run."""
+    from controller_policy import BLOCKED_REASON, controller_is_trusted
+
+    try:
+        spec = controller_spec_for(path)
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    version = controller_version_from_source(path)
+    st.caption(f"Interface accepted: {spec}. Version {version}.")
+    allowed, _reason = controller_is_trusted(spec)
+    if allowed:
+        return None
+    return BLOCKED_REASON
 
 
 def render_compare_tab() -> None:
@@ -780,11 +1115,80 @@ def render_compare_tab() -> None:
     st.dataframe(styled, use_container_width=True)
 
 
+def disturbance_plan(test_friction: bool, test_impact: bool) -> dict:
+    """Friction and impact are independent. Impact uses the full ±350 N range."""
+    from step3_batch_stress import FRICTION_RANGE, LATERAL_FORCE_RANGE
+
+    friction = bool(test_friction)
+    impact = bool(test_impact)
+    return {
+        "scenario": "default" if impact else "slip_only",
+        "nominal_friction": not friction,
+        "friction_range": None if not friction else tuple(FRICTION_RANGE),
+        "force_range": tuple(LATERAL_FORCE_RANGE) if impact else (0.0, 0.0),
+    }
+
+
 def stress_scenario(test_friction: bool, test_impact: bool) -> str:
-    """Closest built-in scenario for the two checkboxes."""
-    if test_impact:
-        return "default" if test_friction else "nominal"
-    return "slip_only"
+    """Scenario name. The nominal-friction flag is separate, so force does not shrink."""
+    return str(disturbance_plan(test_friction, test_impact)["scenario"])
+
+
+SIM_MODES = ("quick", "stress", "custom")
+BUILT_IN_CONTROLLERS = ("pd", "stance_shift", "walk", "reach")
+MODE_LABEL = {"quick": "Quick Test", "stress": "Stress Test", "custom": "Custom Test"}
+TASK_LABEL = {"hold": "Hold", "walk": "Walk", "reach": "Reach"}
+
+
+def validate_episode_count(mode: str, episodes: int) -> int:
+    """Reject counts the selected mode cannot submit."""
+    count = int(episodes)
+    if mode == "quick":
+        if 1 <= count <= 20:
+            return count
+        raise ValueError("Quick Test episodes must be from 1 to 20.")
+    if mode == "stress":
+        if 100 <= count <= 5000 and count % 100 == 0:
+            return count
+        raise ValueError("Stress Test episodes must be from 100 to 5000 in steps of 100.")
+    if mode == "custom":
+        if 1 <= count <= 5000:
+            return count
+        raise ValueError("Custom Test episodes must be from 1 to 5000.")
+    raise ValueError(f"Unknown simulation mode: {mode}")
+
+
+def simulation_settings(
+    mode: str,
+    controller_name: str = "pd",
+    test_friction: bool = True,
+    test_noise: bool = True,
+    test_impact: bool = True,
+) -> dict:
+    """Settings the batch runner already accepts. Quick Test keeps disturbances off."""
+    if mode not in SIM_MODES:
+        raise ValueError(f"Unknown simulation mode: {mode}")
+    if mode == "stress":
+        controller = "pd"
+    else:
+        controller = str(controller_name or "pd")
+        if controller not in BUILT_IN_CONTROLLERS:
+            raise ValueError(f"Unknown built-in controller: {controller}")
+    if mode == "quick":
+        return {
+            "controller_name": controller,
+            "test_friction": False,
+            "test_impact": False,
+            "sensor_noise_level": 0.0,
+            "nominal_baseline": True,
+        }
+    return {
+        "controller_name": controller,
+        "test_friction": bool(test_friction),
+        "test_impact": bool(test_impact),
+        "sensor_noise_level": float(SENSOR_NOISE_WHEN_ENABLED) if test_noise else 0.0,
+        "nominal_baseline": False,
+    }
 
 
 def save_uploaded_file(uploaded, dest: Path) -> Path:
@@ -824,6 +1228,9 @@ def write_uploaded_profile(
     saturation_frac_limit: float | None = None,
     kp: float | None = None,
     kd: float | None = None,
+    target_xyz: list[float] | None = None,
+    walk_distance_m: float | None = None,
+    sensor_noise_level: float | None = None,
 ) -> Path:
     """Profile JSON the batch runner already understands."""
     from robot_package import build_package
@@ -837,9 +1244,45 @@ def write_uploaded_profile(
         kp=kp,
         kd=kd,
     )
+    if target_xyz is not None:
+        payload["target_xyz"] = [float(value) for value in target_xyz]
+    if walk_distance_m is not None:
+        payload["walk_distance_m"] = float(walk_distance_m)
+    if sensor_noise_level is not None:
+        payload["sensor_noise_level"] = float(sensor_noise_level)
+    if ee_tracking_limit_m is not None:
+        payload["tolerance_m"] = float(ee_tracking_limit_m)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return dest
+
+
+def controller_version_from_source(controller_path: Path) -> str:
+    """A version string written in the file. Anything else is unknown."""
+    try:
+        tree = ast.parse(controller_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return "unknown"
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        methods = {item.name for item in node.body if isinstance(item, ast.FunctionDef)}
+        if "act" not in methods:
+            continue
+        for item in node.body:
+            target = None
+            value = None
+            if isinstance(item, ast.Assign) and len(item.targets) == 1:
+                target = item.targets[0]
+                value = item.value
+            elif isinstance(item, ast.AnnAssign):
+                target = item.target
+                value = item.value
+            if not isinstance(target, ast.Name) or target.id != "version":
+                continue
+            if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.strip():
+                return value.value.strip()
+    return "unknown"
 
 
 def controller_spec_for(controller_path: Path) -> str:
@@ -866,8 +1309,13 @@ def simulation_command(
     scenario: str,
     controller: str,
     report_path: Path,
+    mission: str = "hold",
+    sensor_noise_level: float = 0.0,
+    nominal_friction: bool = False,
+    job_id: str | None = None,
+    nominal_baseline: bool = False,
 ) -> list[str]:
-    return [
+    command = [
         sys.executable,
         str(ROOT / "step3_batch_stress.py"),
         "--mode",
@@ -880,9 +1328,22 @@ def simulation_command(
         scenario,
         "--controller",
         controller,
+        "--task",
+        mission,
+        "--sensor-noise",
+        str(float(sensor_noise_level)),
         "--report",
         str(report_path),
+        "--seed",
+        "42",
     ]
+    if nominal_friction or nominal_baseline:
+        command.append("--nominal-friction")
+    if nominal_baseline:
+        command.append("--nominal-baseline")
+    if job_id:
+        command.extend(["--job-id", str(job_id)])
+    return command
 
 
 def process_error_text(result: subprocess.CompletedProcess[str]) -> str:
@@ -908,6 +1369,7 @@ def run_stress_backend(
     saturation_frac_limit: float | None = None,
     kp: float | None = None,
     kd: float | None = None,
+    sensor_noise_level: float = 0.0,
 ) -> subprocess.CompletedProcess[str]:
     from robot_package import validate_profile
     from robot_profile import RobotProfile
@@ -921,17 +1383,21 @@ def run_stress_backend(
         saturation_frac_limit=saturation_frac_limit,
         kp=kp,
         kd=kd,
+        sensor_noise_level=sensor_noise_level,
     )
     validate_profile(RobotProfile(profile_path))
     controller = "pd" if controller_path is None else controller_spec_for(controller_path)
     report = ROOT / "reports" / "batch_failures.json" if report_path is None else report_path
     report.parent.mkdir(parents=True, exist_ok=True)
+    plan = disturbance_plan(test_friction, test_impact)
     command = simulation_command(
         profile_path,
         episodes,
-        stress_scenario(test_friction, test_impact),
+        plan["scenario"],
         controller,
         report,
+        sensor_noise_level=sensor_noise_level,
+        nominal_friction=bool(plan["nominal_friction"]),
     )
     return subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
 
@@ -985,11 +1451,169 @@ def materialize_upload(files, dest: Path, entry_name: str | None = None) -> Path
     return dest / uploaded_relative_path(chosen)
 
 
+def builtin_controller_version(name: str, kp: float | None, kd: float | None) -> str:
+    from controllers import controller_version_of, make_controller
+
+    policy = make_controller(name, 40.0 if kp is None else float(kp), 3.0 if kd is None else float(kd))
+    version = controller_version_of(policy)
+    return version if version != "unknown" else "unknown"
+
+
+def model_choices(folder: Path) -> list[str]:
+    """XML and URDF files inside a robot folder, relative to that folder."""
+    if not folder.is_dir():
+        raise ValueError(f"Robot folder was not found: {folder}")
+    names = [
+        path.relative_to(folder).as_posix()
+        for path in folder.rglob("*")
+        if path.is_file() and path.suffix.lower() in {".xml", ".urdf"}
+    ]
+    if not names:
+        raise ValueError("This folder has no .xml or .urdf file.")
+    return sorted(names)
+
+
+def _enqueue_profile_run(
+    report_path: Path,
+    profile: dict,
+    episodes: int,
+    label: str,
+    extra_config: dict,
+    replay_report: str | None = None,
+) -> dict:
+    import job_queue
+    from investigation import isolation_command, load_report
+
+    report = load_report(report_path)
+    job_id = job_queue.new_job_id()
+    folder = job_queue.job_dir(job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    profile_path = folder / "profile.json"
+    report_out = folder / "report.json"
+    try:
+        profile_path.write_text(json.dumps(profile, indent=2), encoding="utf-8")
+        argv = isolation_command(profile_path, profile, report, episodes, report_out, job_id)
+        friction = report.get("friction_configuration") if isinstance(report.get("friction_configuration"), dict) else {}
+        config = {
+            "model": report.get("robot_model") or (report.get("config") or {}).get("model_path"),
+            "controller": report.get("controller") or "pd",
+            "episodes": int(episodes),
+            "kp": profile.get("kp"),
+            "kd": profile.get("kd"),
+            "sensor_noise_level": profile.get("sensor_noise_level"),
+            "scenario": report.get("scenario"),
+            "nominal_friction": bool(friction.get("nominal")),
+            "mission": report.get("mission") or report.get("task"),
+            "seed": report.get("seed"),
+        }
+        config.update(extra_config)
+        if replay_report:
+            config["replay_report"] = replay_report
+            config["replay_of"] = "report"
+        job = job_queue.blank_job(
+            job_id=job_id,
+            episodes=int(episodes),
+            argv=argv,
+            report_path=report_out,
+            progress_path=folder / "progress.json",
+            log_path=folder / "log.txt",
+            label=label,
+            config=config,
+        )
+        return job_queue.enqueue_record(job)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def enqueue_failure_replay(report_path: Path, episodes: int = 1) -> dict:
+    """Rerun the stored settings from reset and compare the new report with the file."""
+    from investigation import base_profile, load_report
+
+    report = load_report(report_path)
+    return _enqueue_profile_run(
+        report_path,
+        base_profile(report),
+        episodes,
+        label=f"replay {report_path.name}",
+        extra_config={"source_report": str(report_path)},
+        replay_report=str(report_path),
+    )
+
+
+def enqueue_isolation(report_path: Path, parameter: str, value: float, episodes: int = 1) -> dict:
+    """Queue a run that changes one stored parameter and keeps the rest."""
+    from investigation import isolation_profiles, load_report
+
+    report = load_report(report_path)
+    _original, modified, change = isolation_profiles(report, parameter, value)
+    if float(change["original"]) == float(change["modified"]):
+        raise ValueError("The modified value matches the stored value.")
+    return _enqueue_profile_run(
+        report_path,
+        modified,
+        episodes,
+        label=f"isolate {parameter}",
+        extra_config={
+            "investigation": {
+                "source_report": str(report_path),
+                "parameter": parameter,
+                "original_value": change["original"],
+                "modified_value": change["modified"],
+                "trials": int(episodes),
+            }
+        },
+    )
+
+
+def enqueue_replay(source: dict) -> dict:
+    """Queue the stored command again. The comparison runs after the new report exists."""
+    import job_queue
+    from replay import replay_block
+
+    reason = replay_block(source)
+    if reason:
+        raise ValueError(reason)
+    job_id = job_queue.new_job_id()
+    folder = job_queue.job_dir(job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    report = folder / "report.json"
+    argv = [str(part) for part in source["argv"]]
+
+    def put(flag: str, value: str) -> None:
+        if flag in argv:
+            argv[argv.index(flag) + 1] = value
+        else:
+            argv.extend([flag, value])
+
+    put("--report", str(report))
+    put("--job-id", job_id)
+    config = dict(source.get("config") or {})
+    config["replay_of"] = source.get("id")
+    config["replay_report"] = source.get("report_path")
+    try:
+        job = job_queue.blank_job(
+            job_id=job_id,
+            episodes=int(config.get("episodes") or source.get("episodes") or 1),
+            argv=argv,
+            report_path=report,
+            progress_path=folder / "progress.json",
+            log_path=folder / "log.txt",
+            label=f"replay {source.get('label') or source.get('id')}",
+            config=config,
+        )
+        return job_queue.enqueue_record(job)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
 def enqueue_stress_job(
     model_path: Path,
     episodes: int,
     *,
     controller_path: Path | None = None,
+    controller_name: str = "pd",
     test_friction: bool = True,
     test_impact: bool = True,
     task: str | None = None,
@@ -998,6 +1622,11 @@ def enqueue_stress_job(
     saturation_frac_limit: float | None = None,
     kp: float | None = None,
     kd: float | None = None,
+    mission: str = "hold",
+    target_xyz: list[float] | None = None,
+    walk_distance_m: float | None = None,
+    sensor_noise_level: float = 0.0,
+    nominal_baseline: bool = False,
     start_runner: bool = True,
 ) -> dict:
     """Validate the package, then leave a queued job. The page does not wait for MuJoCo."""
@@ -1005,6 +1634,20 @@ def enqueue_stress_job(
     from robot_profile import RobotProfile
 
     import job_queue
+    from controller_policy import controller_is_trusted
+
+    if controller_path is not None:
+        chosen = controller_spec_for(Path(controller_path))
+        allowed, reason = controller_is_trusted(chosen)
+        if not allowed:
+            raise ValueError(reason)
+        controller_version = controller_version_from_source(Path(controller_path))
+    else:
+        chosen = str(controller_name or "pd")
+        allowed, reason = controller_is_trusted(chosen)
+        if not allowed:
+            raise ValueError(reason)
+        controller_version = builtin_controller_version(chosen, kp, kd)
 
     job_id = job_queue.new_job_id()
     folder = job_queue.job_dir(job_id)
@@ -1028,24 +1671,50 @@ def enqueue_stress_job(
             saturation_frac_limit=saturation_frac_limit,
             kp=kp,
             kd=kd,
+            target_xyz=target_xyz,
+            walk_distance_m=walk_distance_m,
+            sensor_noise_level=sensor_noise_level,
         )
         validate_profile(RobotProfile(profile_path))
-        controller = "pd" if controller_copy is None else controller_spec_for(controller_copy)
         report = folder / "report.json"
+        plan = disturbance_plan(test_friction, test_impact)
         job = job_queue.blank_job(
             job_id=job_id,
             episodes=episodes,
             argv=simulation_command(
                 profile_path,
                 episodes,
-                stress_scenario(test_friction, test_impact),
-                controller,
+                plan["scenario"],
+                chosen,
                 report,
+                mission,
+                sensor_noise_level,
+                bool(plan["nominal_friction"]) or bool(nominal_baseline),
+                job_id,
+                bool(nominal_baseline),
             ),
             report_path=report,
             progress_path=folder / "progress.json",
             log_path=folder / "log.txt",
             label=Path(model_path).name,
+            config={
+                "controller": chosen,
+                "controller_file": None if controller_copy is None else str(controller_copy),
+                "controller_version": controller_version,
+                "mission": mission,
+                "task": task,
+                "episodes": int(episodes),
+                "scenario": plan["scenario"],
+                "nominal_friction": bool(plan["nominal_friction"]),
+                "sensor_noise_level": 0.0 if nominal_baseline else float(sensor_noise_level),
+                "nominal_baseline": bool(nominal_baseline),
+                "kp": None if kp is None else float(kp),
+                "kd": None if kd is None else float(kd),
+                "seed": 42,
+                "model": str(model_copy),
+                "target_xyz": target_xyz,
+                "walk_distance_m": walk_distance_m,
+            },
         )
         return job_queue.enqueue_record(job, start_runner=start_runner)
     except Exception:
@@ -1083,208 +1752,567 @@ def render_job_queue() -> None:
     seen = st.session_state.setdefault("queue_seen", {})
     opened_report = False
     for job in jobs:
+        state = job_state(job)
         previous = seen.get(job["id"])
-        if job.get("state") == "done" and previous in {"queued", "running"}:
+        if state == "completed" and previous in {"queued", "running"}:
             st.session_state["queue_report_path"] = job["report_path"]
             opened_report = True
-        seen[job["id"]] = job.get("state")
+        seen[job["id"]] = state
     if not jobs:
         st.caption("No jobs yet.")
         return
     for job in reversed(jobs[-8:]):
+        state = job_state(job)
         done = int(job.get("progress_done") or 0)
         total = int(job.get("progress_total") or job.get("episodes") or 0)
-        label = f"{job['id']} · {job.get('label') or 'robot'} · {job.get('state')} · {done}/{total}"
+        label = f"{job['id']} · {job.get('label') or 'robot'} · {state} · {done}/{total}"
         st.write(label)
-        if job.get("state") == "running" and total > 0:
+        if state == "running" and total > 0:
             st.progress(min(1.0, done / total))
-        if job.get("state") == "error" and job.get("error"):
+        if state == "failed" and job.get("error"):
             st.error(str(job["error"]))
+        result = job.get("result") or {}
+        if state == "completed" and result and not result.get("load_error"):
+            st.caption(
+                f"Task Success {result.get('n_success')}. "
+                f"Task Failure {result.get('n_task_only')}. "
+                f"Safety Failure {result.get('n_safety_only')}. "
+                f"Both {result.get('n_both')}. "
+                f"Controller {result.get('controller')} {result.get('controller_version')}."
+            )
+        replay = job.get("replay") or {}
+        if replay.get("verdict"):
+            st.caption(
+                f"Replay of {replay.get('source_job_id')}: {replay.get('verdict')}. {replay.get('detail')}"
+            )
+        if state == "completed" and st.button("Replay", key=f"replay_{job['id']}"):
+            try:
+                queued = enqueue_replay(job)
+            except (OSError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                st.success(f"Queued {queued['id']}. State: {job_state(queued)}.")
+        manifest = job.get("manifest")
+        if manifest:
+            with st.expander(f"Manifest {job['id']}"):
+                st.json(manifest)
     if opened_report:
         st.rerun()
 
 
-def render_stress_config() -> None:
-    st.subheader("Configure Stress Test")
-    model_files = st.file_uploader(
-        "Robot folder",
-        type=["xml", "urdf", "stl", "obj", "dae", "mtl", "png", "jpg", "jpeg"],
-        accept_multiple_files="directory",
-        key="stress_model",
-        help="Select the whole robot folder. For Unitree G1 that is unitree_g1, which contains scene.xml, g1.xml, and assets.",
-    )
-    model_files = list(model_files or [])
-    entry_name = None
-    xml_names = model_file_names([uploaded.name for uploaded in model_files])
-    if xml_names:
-        entry_name = st.selectbox(
-            "Model file",
-            options=sorted(xml_names),
-            index=sorted(xml_names).index(preferred_model_name(xml_names)),
-            key="stress_model_file",
-        )
-        st.caption("scene.xml is the file to run. g1.xml and the assets folder stay beside it.")
-    elif model_files:
-        st.error("This folder has no .xml or .urdf file. Select the unitree_g1 folder, not assets alone.")
-    controller_file = st.file_uploader(
-        "Controller, optional",
-        type=["py"],
-        key="stress_controller",
-        help="Leave this empty to use the built-in PD. Do not put the assets folder here.",
-    )
-    st.caption("The controller is optional. Leave it empty and the built-in PD is used.")
-    controller_path = None
-    if controller_file is not None:
-        controller_path = save_uploaded_file(
-            controller_file, ROOT / "temp" / "uploaded_controller.py"
-        )
+def _task_fields(mode: str) -> dict:
+    """Task fields the batch profile already accepts. Quick Test does not add a target."""
     task = st.segmented_control(
         "Task",
-        ["stance", "track_ee"],
-        default="stance",
+        ["hold", "walk", "reach"],
+        default="hold",
         required=True,
-        format_func=lambda item: "Stance" if item == "stance" else "End-effector tracking",
-        key="stress_task",
+        format_func=lambda item: TASK_LABEL[item],
+        key="sim_task",
     )
     target_height = None
     ee_limit = None
     sat_limit = None
-    if task == "track_ee":
-        limit_col, sat_col = st.columns(2)
-        with limit_col:
-            ee_limit = float(
+    target_xyz = None
+    walk_distance_m = None
+    if mode != "quick":
+        if task == "reach":
+            limit_col, sat_col = st.columns(2)
+            with limit_col:
+                ee_limit = float(
+                    st.number_input(
+                        "End-effector error limit, m",
+                        min_value=0.001,
+                        value=0.05,
+                        step=0.005,
+                        format="%.3f",
+                        key="sim_ee_limit",
+                    )
+                )
+            with sat_col:
+                sat_limit = float(
+                    st.number_input(
+                        "Saturation fraction limit",
+                        min_value=0.05,
+                        max_value=1.0,
+                        value=0.9,
+                        step=0.05,
+                        key="sim_sat_limit",
+                    )
+                )
+            x_col, y_col, z_col = st.columns(3)
+            with x_col:
+                target_x = float(st.number_input("Target x, m", value=0.8, step=0.05, key="sim_tx"))
+            with y_col:
+                target_y = float(st.number_input("Target y, m", value=0.5, step=0.05, key="sim_ty"))
+            with z_col:
+                target_z = float(st.number_input("Target z, m", value=0.5, step=0.05, key="sim_tz"))
+            target_xyz = [target_x, target_y, target_z]
+        else:
+            if task == "walk":
+                walk_distance_m = float(
+                    st.number_input(
+                        "Walk distance, m", min_value=0.1, value=1.0, step=0.1, key="sim_walk_m"
+                    )
+                )
+            target_height = float(
                 st.number_input(
-                    "End-effector error limit, m",
-                    min_value=0.001,
-                    value=0.05,
-                    step=0.005,
+                    "Target height, m",
+                    min_value=0.01,
+                    value=0.25,
+                    step=0.01,
                     format="%.3f",
-                    key="stress_ee_limit",
+                    key="sim_height",
                 )
             )
-        with sat_col:
-            sat_limit = float(
-                st.number_input(
-                    "Saturation fraction limit",
-                    min_value=0.05,
-                    max_value=1.0,
-                    value=0.9,
-                    step=0.05,
-                    key="stress_sat_limit",
-                )
-            )
-    else:
-        target_height = float(
-            st.number_input(
-                "Target height, m",
-                min_value=0.01,
-                value=0.25,
-                step=0.01,
-                format="%.3f",
-                key="stress_height",
-            )
-        )
-    gain_col, damp_col = st.columns(2)
-    with gain_col:
-        kp = float(
-            st.number_input(
-                "PD kp",
-                min_value=0.1,
-                value=40.0,
-                step=1.0,
-                key="stress_kp",
-            )
-        )
-    with damp_col:
-        kd = float(
-            st.number_input(
-                "PD kd",
-                min_value=0.1,
-                value=3.0,
-                step=0.5,
-                key="stress_kd",
-            )
-        )
-    count_col, price_col = st.columns([3, 1], vertical_alignment="bottom")
-    with count_col:
-        episodes = int(
-            st.select_slider(
-                "Episodes",
-                options=list(range(100, 5001, 100)),
-                value=1000,
-                key="stress_episodes",
-            )
-        )
-    with price_col:
-        st.markdown(f"**Estimated price: {format_estimated_price(episodes)}**")
-    friction, noise, impact = st.columns(3)
-    with friction:
-        test_friction = st.checkbox("Test friction", value=True, key="stress_friction")
-    with noise:
-        st.checkbox("Test sensor noise", value=True, key="stress_sensor_noise")
-    with impact:
-        test_impact = st.checkbox("Test external impact", value=True, key="stress_impact")
-    st.html(
-        """
-        <style>
-        .st-key-run_simulation button {
-          background-color: #168a45;
-          color: #ffffff;
-          border: 1px solid #0e6a34;
-          min-height: 3.2rem;
-          font-size: 1.05rem;
-          font-weight: 650;
-        }
-        .st-key-run_simulation button:hover,
-        .st-key-run_simulation button:focus {
-          background-color: #127539;
-          color: #ffffff;
-          border-color: #0c5c2d;
-        }
-        </style>
-        """
+    return {
+        "mission": str(task),
+        "task": "track_ee" if task == "reach" else "stance",
+        "target_height": target_height,
+        "ee_tracking_limit_m": ee_limit,
+        "saturation_frac_limit": sat_limit,
+        "target_xyz": target_xyz,
+        "walk_distance_m": walk_distance_m,
+    }
+
+
+def _robot_selection() -> dict | None:
+    """Typed folder or directory upload. A typed folder is used when it contains a model."""
+    folder_text = st.text_input(
+        "Robot folder path",
+        key="sim_folder_path",
+        help="Path of the folder that contains the model and its meshes.",
     )
-    if st.button("🚀 Run Simulation", key="run_simulation", width="stretch"):
-        if not model_files or entry_name is None:
-            st.error("Select the robot folder before running the simulation.")
+    local_entry = None
+    if folder_text.strip():
+        try:
+            local_models = model_choices(Path(folder_text.strip()))
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            preferred = preferred_model_name(local_models)
+            local_entry = st.selectbox(
+                "Model file",
+                options=local_models,
+                index=local_models.index(preferred),
+                key="sim_local_model",
+            )
+            model_path = Path(folder_text.strip()) / local_entry
+            try:
+                from robot_package import PackageError, build_package
+
+                preview_task = "track_ee" if st.session_state.get("sim_task") == "reach" else "stance"
+                generated = build_package(model_path, preview_task)
+            except (OSError, PackageError, ValueError) as exc:
+                st.error(f"Could not read the model: {exc}")
+                local_entry = None
+            else:
+                st.caption(
+                    f"Model compiled. {generated['num_motors']} actuators. "
+                    f"Target height {float(generated['target_height']):.3f} m."
+                )
+    model_files = list(
+        st.file_uploader(
+            "Robot folder",
+            type=["xml", "urdf", "stl", "obj", "dae", "mtl", "png", "jpg", "jpeg"],
+            accept_multiple_files="directory",
+            key="sim_model_dir",
+            help="Select the folder that contains the model and its meshes.",
+        )
+        or []
+    )
+    entry_name = None
+    xml_names = model_file_names([uploaded.name for uploaded in model_files])
+    if xml_names and local_entry is None:
+        entry_name = st.selectbox(
+            "Uploaded model file",
+            options=sorted(xml_names),
+            index=sorted(xml_names).index(preferred_model_name(xml_names)),
+            key="sim_model_file",
+        )
+    elif model_files and local_entry is None:
+        st.error("This folder has no .xml or .urdf file.")
+    if local_entry is not None:
+        return {"kind": "path", "path": Path(folder_text.strip()) / local_entry}
+    if entry_name is not None:
+        return {"kind": "upload", "files": model_files, "entry": entry_name}
+    return None
+
+
+def render_simulation_testing() -> None:
+    st.subheader("Simulation Testing")
+    st.caption(
+        "Quick Test checks a model. Stress Test repeats it under friction, sensor noise, and impact. "
+        "Custom Test combines the supported settings from both."
+    )
+    robot = _robot_selection()
+    mode = st.segmented_control(
+        "Mode",
+        list(SIM_MODES),
+        default="quick",
+        required=True,
+        format_func=lambda item: MODE_LABEL[item],
+        key="sim_mode",
+    )
+    if mode == "stress":
+        controller_name = "pd"
+        st.caption("Stress Test uses the built-in PD controller.")
+    else:
+        controller_name = st.segmented_control(
+            "Built-in controller",
+            list(BUILT_IN_CONTROLLERS),
+            default="pd",
+            required=True,
+            key="sim_controller",
+        )
+    fields = _task_fields(str(mode))
+    gain_col, damp_col = st.columns(2, vertical_alignment="bottom")
+    with gain_col:
+        kp = float(st.number_input("PD kp", min_value=0.1, value=40.0, step=1.0, key="sim_kp"))
+    with damp_col:
+        kd = float(st.number_input("PD kd", min_value=0.1, value=3.0, step=0.5, key="sim_kd"))
+    test_friction = True
+    test_noise = True
+    test_impact = True
+    if mode == "quick":
+        episodes = int(st.slider("Episodes", min_value=1, max_value=20, value=1, step=1, key="sim_quick_episodes"))
+        st.caption(
+            "Quick Test keeps the original mass and joint pose, nominal friction, "
+            "no sensor noise, and no external impact."
+        )
+    elif mode == "stress":
+        count_col, price_col = st.columns([3, 1], vertical_alignment="bottom")
+        with count_col:
+            episodes = int(
+                st.select_slider(
+                    "Episodes",
+                    options=list(range(100, 5001, 100)),
+                    value=1000,
+                    key="sim_stress_episodes",
+                )
+            )
+        with price_col:
+            st.markdown(f"**Estimated price: {format_estimated_price(episodes)}**")
+    else:
+        episodes = int(
+            st.number_input(
+                "Episodes", min_value=1, max_value=5000, value=1, step=1, key="sim_custom_episodes"
+            )
+        )
+    if mode != "quick":
+        friction_col, noise_col, impact_col = st.columns(3)
+        with friction_col:
+            test_friction = st.checkbox("Test friction", value=True, key="sim_friction")
+        with noise_col:
+            test_noise = st.checkbox("Test sensor noise", value=True, key="sim_noise")
+        with impact_col:
+            test_impact = st.checkbox("Test external impact", value=True, key="sim_impact")
+    st.caption("Custom Python controllers are not supported.")
+    if st.button(f"Run {MODE_LABEL[str(mode)]}", key=f"sim_run_{mode}", width="content"):
+        if robot is None:
+            st.error("Select a robot folder with an XML or URDF file before running.")
         else:
             try:
-                model_path = materialize_upload(
-                    model_files,
-                    ROOT / "temp" / "uploaded_robot",
-                    entry_name,
+                if robot["kind"] == "path":
+                    model_path = robot["path"]
+                else:
+                    model_path = materialize_upload(
+                        robot["files"], ROOT / "temp" / "uploaded_robot", robot["entry"]
+                    )
+                settings = simulation_settings(
+                    str(mode),
+                    str(controller_name),
+                    bool(test_friction),
+                    bool(test_noise),
+                    bool(test_impact),
                 )
+                count = validate_episode_count(str(mode), episodes)
                 job = enqueue_stress_job(
                     model_path,
-                    episodes,
-                    controller_path=controller_path,
-                    test_friction=bool(test_friction),
-                    test_impact=bool(test_impact),
-                    task=task,
-                    target_height=target_height,
-                    ee_tracking_limit_m=ee_limit,
-                    saturation_frac_limit=sat_limit,
+                    count,
+                    controller_path=None,
+                    mission=fields["mission"],
+                    task=fields["task"],
                     kp=kp,
                     kd=kd,
+                    target_height=fields["target_height"],
+                    ee_tracking_limit_m=fields["ee_tracking_limit_m"],
+                    saturation_frac_limit=fields["saturation_frac_limit"],
+                    target_xyz=fields["target_xyz"],
+                    walk_distance_m=fields["walk_distance_m"],
+                    **settings,
                 )
             except (OSError, ValueError) as exc:
                 st.error(str(exc))
             else:
-                st.success(f"Queued {job['id']}. The run continues in the background.")
+                st.success(f"Queued {job['id']}. State: {job_state(job)}.")
+    st.caption("Built-in Go2 uses configs/go2.json. One hold episode, nominal friction, no impact.")
+    if st.button("Run Built-in Go2", key="sim_builtin_go2"):
+        try:
+            job = enqueue_builtin_go2(episodes=1)
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"Queued {job['id']}. State: {job_state(job)}.")
     render_job_queue()
+
+
+@st.cache_data(show_spinner=False)
+def cached_failure_view(report_path: str, episode_number: int, stamp: float) -> dict:
+    from investigation import failed_episodes, failure_view, load_report
+
+    del stamp
+    report = load_report(Path(report_path))
+    match = None
+    for episode in failed_episodes(report):
+        if int(episode.get("episode") or 0) == int(episode_number):
+            match = episode
+            break
+    if match is None:
+        raise ValueError("That episode is not a stored failure.")
+    return failure_view(report, match)
+
+
+def _matching_jobs(report_path: str) -> tuple[dict | None, dict | None]:
+    import job_queue
+
+    source = str(Path(report_path))
+    replay_job = None
+    isolation_job = None
+    for job in job_queue.list_jobs():
+        config = job.get("config") or {}
+        if str(config.get("replay_report") or "") == source:
+            replay_job = job
+        investigation = config.get("investigation") or {}
+        if str(investigation.get("source_report") or "") == source:
+            isolation_job = job
+    return replay_job, isolation_job
+
+
+def render_investigation_tab() -> None:
+    from investigation import (
+        INCONCLUSIVE,
+        compare_conditions,
+        load_report,
+        save_investigation,
+    )
+
+    st.subheader("Failure Investigation")
+    st.caption(
+        "Opens one stored failure, reruns it from reset, and changes a single parameter. "
+        "Task failure and safety failure stay separate. A small sample is evidence inconclusive, not a root cause."
+    )
+    report_path = st.text_input(
+        "Report path",
+        value="reports/check_panda_reach_safety.json",
+        key="investigation_report",
+    )
+    path = Path(report_path)
+    if not path.is_file():
+        st.error(f"Report file was not found: {path}")
+        return
+    try:
+        report = load_report(path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        st.error(str(exc))
+        return
+    failures = [
+        episode
+        for episode in report.get("episodes") or []
+        if isinstance(episode, dict)
+        and (
+            episode.get("outcome") in {"task_only", "safety_only", "both"}
+            or (episode.get("outcome") is None and episode.get("failed") is True)
+        )
+    ]
+    if not failures:
+        st.info("This report has no failed episode.")
+        return
+    labels = []
+    for episode in failures:
+        kind = episode.get("outcome") or "safety flag, outcome not recorded"
+        labels.append(f"Episode {int(episode.get('episode') or 0)} · {kind}")
+    choice = st.selectbox("Failed episode", labels, key="investigation_episode")
+    episode = failures[labels.index(choice)]
+    episode_number = int(episode.get("episode") or 0)
+    try:
+        view = cached_failure_view(str(path.resolve()), episode_number, path.stat().st_mtime)
+    except (OSError, ValueError) as exc:
+        st.error(str(exc))
+        return
+    replay_job, isolation_job = _matching_jobs(str(path.resolve()))
+    shown = dict(view)
+    shown["replay"] = dict(view.get("replay") or {})
+    if replay_job and replay_job.get("replay"):
+        shown["replay"]["result"] = replay_job.get("replay")
+    cards = st.columns(4)
+    cards[0].metric("Classification", str(shown.get("classification")))
+    cards[1].metric("Task success", str(shown.get("task_success")))
+    cards[2].metric("Safety failure", str(shown.get("safety_failure")))
+    cards[3].metric("Safety flag", str(shown.get("safety_flag")))
+    st.caption(
+        f"Failure step {shown.get('failure_step')}, time {shown.get('failure_time_s')}. "
+        f"Model {shown.get('robot_model')}. Controller {shown.get('controller')} {shown.get('controller_version')}. "
+        f"Seed {shown.get('seed')}."
+    )
+    if shown.get("failure_timing_note"):
+        st.caption(str(shown["failure_timing_note"]))
+    st.caption(str((shown.get("replay") or {}).get("note")))
+    with st.expander("Original conditions"):
+        st.json(
+            {
+                "initial_conditions": shown.get("initial_conditions"),
+                "sampled_parameters": shown.get("sampled_parameters"),
+                "applied_parameters": shown.get("applied_parameters"),
+                "physical_metrics": shown.get("physical_metrics"),
+                "manifest": {
+                    "model_sha256": (shown.get("manifest") or {}).get("model_sha256"),
+                    "timestep": (shown.get("manifest") or {}).get("timestep"),
+                    "solver": (shown.get("manifest") or {}).get("solver"),
+                    "reproduction": (shown.get("manifest") or {}).get("reproduction"),
+                    "exact_continuation": (shown.get("manifest") or {}).get("exact_continuation"),
+                    "asset_count": len((shown.get("manifest") or {}).get("asset_hashes") or {}),
+                },
+                "replay": shown.get("replay"),
+            }
+        )
+    parameter = st.segmented_control(
+        "Suspected parameter",
+        options=["kp", "kd", "sensor_noise_level"],
+        default="kp",
+        key="investigation_parameter",
+    )
+    if parameter is None:
+        parameter = "kp"
+    stored_value = (shown.get("applied_parameters") or {}).get(parameter)
+    if stored_value is None and parameter in {"kp", "kd"}:
+        stored_value = (shown.get("manifest") or {}).get("controller_configuration", {}).get(parameter)
+    modified_value = st.number_input(
+        "Modified value",
+        value=float(0.0 if stored_value is None else stored_value),
+        key=f"investigation_value_{parameter}_{episode_number}",
+        format="%.4f",
+    )
+    trials = int(
+        st.number_input(
+            "Paired trials",
+            min_value=1,
+            max_value=5,
+            value=1,
+            key="investigation_trials",
+            help="Reruns episodes 1..N. A conclusion from fewer than 5 pairs is evidence inconclusive.",
+        )
+    )
+    run_episodes = max(episode_number, trials)
+    if run_episodes > 5:
+        st.warning(
+            "This episode is past the first 5. The comparison stays on episodes 1..5 and does not start a long batch."
+        )
+        run_episodes = 5
+    action_replay, action_compare = st.columns(2)
+    if action_replay.button("Replay from reset", key="investigation_replay"):
+        try:
+            job = enqueue_failure_replay(path.resolve(), run_episodes)
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"Queued {job['id']}. The replay starts from reset, not from the failure step.")
+    if action_compare.button("Run controlled comparison", key="investigation_compare"):
+        try:
+            if float(modified_value) == float(stored_value):
+                raise ValueError("The modified value matches the stored value.")
+            job = enqueue_isolation(path.resolve(), str(parameter), float(modified_value), run_episodes)
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            st.success(
+                f"Queued {job['id']}. Only {parameter} changes, from {stored_value} to {modified_value}."
+            )
+    comparison = None
+    if isolation_job and job_state(isolation_job) == "completed" and Path(str(isolation_job.get("report_path"))).is_file():
+        try:
+            modified_report = load_report(Path(str(isolation_job["report_path"])))
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            wanted = {
+                int(item["seed"])
+                for item in report.get("episodes") or []
+                if isinstance(item, dict) and item.get("seed") is not None and int(item.get("episode") or 0) <= run_episodes
+            }
+            comparison = compare_conditions(report.get("episodes") or [], modified_report.get("episodes") or [], wanted)
+            change = (isolation_job.get("config") or {}).get("investigation") or {}
+            st.metric("Paired trials", str(comparison["n_pairs"]))
+            st.metric("Paired observation", str(comparison["observation"]))
+            st.metric("Statistical conclusion", str(comparison["conclusion"]))
+            st.caption(str(comparison["limitation"]))
+            st.caption(
+                f"{change.get('parameter')} original {change.get('original_value')} "
+                f"modified {change.get('modified_value')}. This is not a proven root cause."
+            )
+            rate_rows = []
+            for name, row in comparison["rates"].items():
+                rate_rows.append(
+                    {
+                        "Rate": name,
+                        "Original": row["original_rate"],
+                        "Modified": row["modified_rate"],
+                        "Difference": row["difference"],
+                        "n": row["n"],
+                        "Original CI low": row["original_ci95"][0],
+                        "Original CI high": row["original_ci95"][1],
+                        "Modified CI low": row["modified_ci95"][0],
+                        "Modified CI high": row["modified_ci95"][1],
+                    }
+                )
+            st.dataframe(rate_rows, width="stretch", alt="Original and modified rates with sample size and confidence intervals")
+            if comparison["conclusion"] == INCONCLUSIVE:
+                st.caption("The sample does not support a stronger claim.")
+    elif isolation_job:
+        st.caption(f"Comparison {isolation_job.get('id')} is {job_state(isolation_job)}.")
+    if replay_job:
+        verdict = (replay_job.get("replay") or {}).get("verdict")
+        detail = (replay_job.get("replay") or {}).get("detail")
+        st.caption(
+            f"Reset replay {replay_job.get('id')} is {job_state(replay_job)}. "
+            f"Measured verdict: {verdict or 'not ready'}. {detail or ''}"
+        )
+    record = {
+        "source_report": str(path.resolve()),
+        "episode_number": episode_number,
+        "failure": shown,
+        "comparison": comparison,
+        "replay_job": None if replay_job is None else replay_job.get("id"),
+        "isolation_job": None if isolation_job is None else isolation_job.get("id"),
+        "proven_root_cause": False,
+    }
+    if comparison is not None and isolation_job is not None:
+        destination = ROOT / "investigations" / f"{isolation_job['id']}.json"
+        if not destination.is_file():
+            save_investigation(record, destination)
+    st.download_button(
+        "Export investigation report",
+        data=json.dumps(record, indent=2),
+        file_name=f"investigation_episode_{episode_number}.json",
+        mime="application/json",
+        key="investigation_export",
+    )
 
 
 def render_workspace() -> None:
     with st.sidebar:
-        if st.button("Logout", key="logout"):
+        if st.button("Leave workspace", key="logout"):
             st.session_state["logged_in"] = False
             st.session_state["show_auth"] = False
             st.rerun()
+        st.caption(
+            "No signed-in user. Queue files on this computer are readable by anyone who can open this app or the queue folder."
+        )
     st.title("Robo AI — Stress Test Dashboard")
-    render_stress_config()
+    render_simulation_testing()
     st.divider()
-    tab_batch, tab_compare, tab_upload = st.tabs(
-        ["Batch Analysis", "A/B Comparison", "Upload & Run"],
+    tab_batch, tab_compare, tab_failure = st.tabs(
+        ["Batch Analysis", "A/B Comparison", "Failure Investigation"],
         key="main_tabs",
         on_change="rerun",
     )
@@ -1294,9 +2322,9 @@ def render_workspace() -> None:
     if tab_compare.open:
         with tab_compare:
             render_compare_tab()
-    if tab_upload.open:
-        with tab_upload:
-            render_upload_tab()
+    if tab_failure.open:
+        with tab_failure:
+            render_investigation_tab()
 
 
 def main() -> None:

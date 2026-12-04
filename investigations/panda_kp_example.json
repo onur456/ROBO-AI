@@ -1,0 +1,112 @@
+{
+  "source_report": "C:\\Users\\HP\\Desktop\\Robo AI mvp\\reports\\check_panda_reach_safety.json",
+  "parameter": {
+    "parameter": "kp",
+    "original": 40.0,
+    "modified": 25.0
+  },
+  "replay_verdict": {
+    "verdict": "different",
+    "detail": "episode 1 controller_version, episode 1 simulator"
+  },
+  "replayed_outcome": "task_only",
+  "isolated_outcome": "task_only",
+  "comparison": {
+    "n_pairs": 1,
+    "observation": "Failure reproduced",
+    "conclusion": "Evidence inconclusive",
+    "limitation": "Sample size is 1 paired trials. A rate conclusion needs at least 5.",
+    "rates": {
+      "success": {
+        "n": 1,
+        "original_count": 0,
+        "modified_count": 0,
+        "original_rate": 0.0,
+        "modified_rate": 0.0,
+        "difference": 0.0,
+        "original_ci95": [
+          0.0,
+          0.7934506856227626
+        ],
+        "modified_ci95": [
+          0.0,
+          0.7934506856227626
+        ]
+      },
+      "task": {
+        "n": 1,
+        "original_count": 1,
+        "modified_count": 1,
+        "original_rate": 1.0,
+        "modified_rate": 1.0,
+        "difference": 0.0,
+        "original_ci95": [
+          0.20654931437723745,
+          1.0
+        ],
+        "modified_ci95": [
+          0.20654931437723745,
+          1.0
+        ]
+      },
+      "safety": {
+        "n": 1,
+        "original_count": 0,
+        "modified_count": 0,
+        "original_rate": 0.0,
+        "modified_rate": 0.0,
+        "difference": 0.0,
+        "original_ci95": [
+          0.0,
+          0.7934506856227626
+        ],
+        "modified_ci95": [
+          0.0,
+          0.7934506856227626
+        ]
+      }
+    },
+    "metric_differences": {
+      "min_z": {
+        "n": 1,
+        "mean_difference": 0.0
+      },
+      "final_z": {
+        "n": 1,
+        "mean_difference": 0.0
+      },
+      "saturation_frac": {
+        "n": 1,
+        "mean_difference": 0.0
+      },
+      "max_abs_roll": {
+        "n": 1,
+        "mean_difference": 0.0
+      },
+      "max_abs_pitch": {
+        "n": 1,
+        "mean_difference": 0.0
+      },
+      "contact_slip_m": {
+        "n": 1,
+        "mean_difference": 0.0
+      },
+      "ee_target_distance": {
+        "n": 1,
+        "mean_difference": 0.0
+      }
+    },
+    "proven_root_cause": false
+  },
+  "failure": {
+    "classification": "task_only",
+    "seed": 42000127,
+    "failure_step": null,
+    "failure_time_s": null,
+    "task_success": false,
+    "safety_failure": false,
+    "controller_version": "unknown",
+    "robot_model": "C:\\Users\\HP\\Desktop\\mujoco_menagerie-main\\mujoco_menagerie-main\\franka_emika_panda\\scene.xml"
+  },
+  "proven_root_cause": false
+}

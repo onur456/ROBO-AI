@@ -43,6 +43,7 @@ class QueueScheduleTest(unittest.TestCase):
     def setUp(self) -> None:
         self._dir = job_queue.QUEUE_DIR
         self._lock = job_queue.LOCK_PATH
+        self._last = job_queue.LAST_COMPLETED_PATH
         self._procs = dict(job_queue._PROCS)
         self._env = os.environ.get("ROBO_MAX_MUJOCO_WORKERS")
 
@@ -57,6 +58,7 @@ class QueueScheduleTest(unittest.TestCase):
         job_queue._PROCS.update(self._procs)
         job_queue.QUEUE_DIR = self._dir
         job_queue.LOCK_PATH = self._lock
+        job_queue.LAST_COMPLETED_PATH = self._last
         if self._env is None:
             os.environ.pop("ROBO_MAX_MUJOCO_WORKERS", None)
         else:
@@ -69,6 +71,7 @@ class QueueScheduleTest(unittest.TestCase):
             root = Path(folder)
             job_queue.QUEUE_DIR = root / "jobs"
             job_queue.LOCK_PATH = root / "jobs.lock"
+            job_queue.LAST_COMPLETED_PATH = root / "last_completed.json"
             os.environ["ROBO_MAX_MUJOCO_WORKERS"] = "2"
             script = root / "fake_job.py"
             script.write_text(
@@ -131,11 +134,11 @@ class QueueScheduleTest(unittest.TestCase):
             while time.time() < deadline:
                 job_queue.pump_once()
                 states = {job["id"]: job for job in job_queue.list_jobs()}
-                if states["aaaa"]["state"] == "done" and states["bbbb"]["state"] == "done":
+                if states["aaaa"]["state"] == "completed" and states["bbbb"]["state"] == "completed":
                     break
                 time.sleep(0.2)
-            self.assertEqual(states["aaaa"]["state"], "done")
-            self.assertEqual(states["bbbb"]["state"], "done")
+            self.assertEqual(states["aaaa"]["state"], "completed")
+            self.assertEqual(states["bbbb"]["state"], "completed")
             self.assertEqual(
                 sum(int(job["workers_assigned"]) for job in states.values()),
                 0,
@@ -168,6 +171,57 @@ class ProgressWriteTest(unittest.TestCase):
         finally:
             os.replace = previous
             s3.PROGRESS_PATH = None
+
+
+class LastReportTest(unittest.TestCase):
+    def test_refresh_reopens_the_last_job_and_a_missing_file_is_not_replaced(self) -> None:
+        import json
+        import tempfile
+
+        from dashboard.workspace import opening_report
+
+        previous = job_queue.LAST_COMPLETED_PATH
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                job_queue.LAST_COMPLETED_PATH = root / "last_completed.json"
+                older = root / "older.json"
+                newer = root / "newer.json"
+                older.write_text('{"episodes":[]}', encoding="utf-8")
+                newer.write_text('{"episodes":[{"episode":1}]}', encoding="utf-8")
+                job_queue.remember_completed_job(
+                    {
+                        "id": "old",
+                        "report_path": str(older),
+                        "finished_at": "2026-11-01T00:00:00+00:00",
+                        "label": "old",
+                    }
+                )
+                job_queue.remember_completed_job(
+                    {
+                        "id": "new",
+                        "report_path": str(newer),
+                        "finished_at": "2026-11-30T00:00:00+00:00",
+                        "label": "new",
+                    }
+                )
+                found = job_queue.latest_completed_job()
+                self.assertEqual(found["id"], "new")
+                self.assertIsNone(found["load_error"])
+                path, error = opening_report(found, "reports/batch_failures.json")
+                self.assertEqual(path, str(newer))
+                self.assertIsNone(error)
+                stored = json.loads(job_queue.LAST_COMPLETED_PATH.read_text(encoding="utf-8"))
+                self.assertEqual(stored["id"], "new")
+                newer.unlink()
+                broken = job_queue.latest_completed_job()
+                self.assertEqual(broken["id"], "new")
+                self.assertIn("missing", broken["load_error"])
+                path, error = opening_report(broken, "reports/batch_failures.json")
+                self.assertIsNone(path)
+                self.assertNotIn("batch_failures.json", error)
+        finally:
+            job_queue.LAST_COMPLETED_PATH = previous
 
 
 if __name__ == "__main__":

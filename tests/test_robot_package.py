@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import mujoco
+
 from robot_package import PackageError, build_package, validate_profile
 from robot_profile import RobotProfile
 
@@ -24,6 +26,13 @@ class RobotPackageTest(unittest.TestCase):
         arm = RobotProfile(ROOT / "configs" / "robot_arm.json")
         self.assertEqual(arm.task, "track_ee")
         validate_profile(arm)
+
+    def test_go2_scene_reads_the_keyframe_height(self) -> None:
+        profile = json.loads((ROOT / "configs" / "go2.json").read_text(encoding="utf-8"))
+        model_path = Path(profile["model_path"])
+        compiled = mujoco.MjModel.from_xml_path(str(model_path))
+        package = build_package(model_path, "stance")
+        self.assertAlmostEqual(package["target_height"], float(compiled.key_qpos[0, 2]))
 
     def test_missing_mesh_is_reported_before_compile(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

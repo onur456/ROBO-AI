@@ -19,7 +19,7 @@ from typing import Protocol
 import numpy as np
 
 STANCE_SHIFT_RAD = 0.20
-CONTROLLER_NAMES = ("pd", "stance_shift")
+CONTROLLER_NAMES = ("pd", "stance_shift", "walk", "reach")
 CONTROLLER_IMPORT_ROOT: str | None = None
 _ATTR_CACHE: dict[tuple[str, str, int], object] = {}
 
@@ -35,13 +35,20 @@ class StanceController(Protocol):
         obs: dict,
         step: int,
         dt: float,
-        target_qpos: np.ndarray,
+        task_action,
     ) -> np.ndarray:
-        """Actuator command from the joint observation and the target stance."""
+        """Actuator command. task_action is the task goal, or a joint-target array."""
 
 
 class JointPDController:
-    """Current joint PD: kp * (q_target - q) - kd * v."""
+    """Current joint PD: kp * (q_target - q) - kd * v.
+
+    task_action may be the joint target array, or a dict with key q.
+    """
+
+    accepts_task_action = True
+    tasks = ("hold",)
+    version = "pd-1"
 
     def __init__(self, kp: float, kd: float, name: str = "pd", q_shift: float = 0.0):
         self.kp = float(kp)
@@ -52,22 +59,31 @@ class JointPDController:
     def reset(self) -> None:
         return None
 
+    def _target_q(self, task_action) -> np.ndarray:
+        if isinstance(task_action, dict):
+            if task_action.get("q") is None:
+                raise ValueError("task_action for a joint PD controller needs q")
+            return np.asarray(task_action["q"], dtype=float)
+        return np.asarray(task_action, dtype=float)
+
     def act(
         self,
         obs: dict,
         step: int,
         dt: float,
-        target_qpos: np.ndarray,
+        task_action,
     ) -> np.ndarray:
         del step, dt
         q = np.asarray(obs["q"], dtype=float)
         v = np.asarray(obs["v"], dtype=float)
-        target = np.asarray(target_qpos, dtype=float) + self.q_shift
+        target = self._target_q(task_action) + self.q_shift
         return self.kp * (target - q) - self.kd * v
 
 
 class StanceShiftController(JointPDController):
     """The same PD, with the target stance shifted by a constant angle."""
+
+    version = "stance-shift-1"
 
     def __init__(self, kp: float, kd: float, shift: float = STANCE_SHIFT_RAD):
         super().__init__(kp, kd, name="stance_shift", q_shift=float(shift))
@@ -111,6 +127,8 @@ def _spec_parts(spec: str) -> tuple[str, str | None]:
     if text in CONTROLLER_NAMES:
         return text, None
     if ":" not in text:
+        if text.endswith(".py"):
+            return text, "__auto__"
         known = ", ".join(CONTROLLER_NAMES)
         raise ValueError(
             f"invalid controller spec {text!r}: missing ':'. "
@@ -137,9 +155,55 @@ def _looks_like_file(location: str) -> bool:
     return Path(location).expanduser().is_file()
 
 
+def _load_file_module(path: Path):
+    resolved = Path(path).resolve()
+    mtime = int(resolved.stat().st_mtime_ns)
+    module_name = f"external_controller_{abs(hash((str(resolved), mtime)))}"
+    loaded = importlib.util.spec_from_file_location(module_name, resolved)
+    if loaded is None or loaded.loader is None:
+        raise ValueError(f"could not read controller file: {resolved}")
+    module = importlib.util.module_from_spec(loaded)
+    try:
+        loaded.loader.exec_module(module)
+    except Exception as exc:
+        raise ValueError(
+            f"could not load controller file {resolved}: {type(exc).__name__}: {exc}"
+        ) from exc
+    return module
+
+
+def _infer_controller_attr(module) -> str:
+    """One class with act(), or a compute() function, when the spec is a bare .py path."""
+    classes = [
+        name
+        for name, obj in vars(module).items()
+        if inspect.isclass(obj)
+        and obj.__module__ == module.__name__
+        and callable(getattr(obj, "act", None))
+    ]
+    if len(classes) == 1:
+        return classes[0]
+    compute = getattr(module, "compute", None)
+    if callable(compute):
+        return "compute"
+    raise ValueError(
+        f"controller file {getattr(module, '__file__', '')} needs one class with act() "
+        "or a function named compute()"
+    )
+
+
 def canonical_controller_spec(spec: str) -> str:
     """Built-in name, absolute path.py:Attr, or module:Attr."""
     location, attr = _spec_parts(spec)
+    if attr == "__auto__":
+        path = Path(location).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        if not path.is_file():
+            raise ValueError(f"controller file not found: {path}")
+        loaded = _load_file_module(path.resolve())
+        attr = _infer_controller_attr(loaded)
+        return f"{path.resolve()}:{attr}"
     if attr is None:
         return location
     if _looks_like_file(location):
@@ -388,12 +452,55 @@ def _build_external(obj, kp: float, kd: float, label: str):
     )
 
 
+def _load_task_controller(filename: str, attr: str, kp: float, kd: float):
+    path = Path(__file__).resolve().parent / "controllers" / filename
+    if not path.is_file():
+        raise ValueError(f"controller file not found: {path}")
+    module = _load_file_module(path)
+    obj = getattr(module, attr, None)
+    if obj is None:
+        raise ValueError(f"file {path} has no attribute {attr!r}")
+    return _build_external(obj, kp, kd, f"{path}:{attr}")
+
+
+def controller_tasks(controller) -> tuple[str, ...]:
+    """Tasks this controller can execute. A legacy controller only holds a joint pose."""
+    listed = getattr(controller, "tasks", None)
+    if listed:
+        return tuple(listed)
+    return ("hold",)
+
+
+def require_task_support(controller, mission: str) -> None:
+    """Stop before a batch if this controller cannot execute the mission."""
+    supported = controller_tasks(controller)
+    if mission in supported:
+        return
+    name = getattr(controller, "name", None) or type(controller).__name__
+    raise ValueError(
+        f"controller {name!r} does not implement task {mission!r} "
+        f"(it implements {', '.join(supported)}). The run was not started."
+    )
+
+
+def controller_version_of(controller) -> str:
+    """Version string declared by the controller. Missing versions stay unknown."""
+    raw = getattr(controller, "version", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "unknown"
+
+
 def make_controller(name: str, kp: float, kd: float):
     spec = canonical_controller_spec(name)
     if spec == "pd":
         return JointPDController(kp, kd, name="pd")
     if spec == "stance_shift":
         return StanceShiftController(kp, kd)
+    if spec == "walk":
+        return _load_task_controller("scripted_walker.py", "ScriptedWalker", kp, kd)
+    if spec == "reach":
+        return _load_task_controller("scripted_reacher.py", "ScriptedReacher", kp, kd)
     location, attr = _spec_parts(spec)
     if attr is None:
         known = ", ".join(CONTROLLER_NAMES)

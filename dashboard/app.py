@@ -95,17 +95,15 @@ _LANDING = """
 def render_landing() -> None:
     st.html(_LANDING)
     st.space("small")
-    if st.button("Login / Sign Up", type="primary", key="open_auth"):
-        st.session_state["show_auth"] = True
-    if st.session_state.get("show_auth"):
-        with st.container(border=True):
-            st.subheader("Sign in")
-            st.text_input("Email", key="auth_email")
-            st.text_input("Password", type="password", key="auth_password")
-            st.caption("No account database. Any email opens the workspace.")
-            if st.button("Enter Workspace", type="primary", key="enter_workspace"):
-                st.session_state["logged_in"] = True
-                st.rerun()
+    st.caption(
+        "Sign-in is not available. Streamlit authentication needs an OIDC provider "
+        "in .streamlit/secrets.toml ([auth] client_id, client_secret, server_metadata_url, "
+        "redirect_uri, and cookie_secret) plus streamlit[auth]. That file is not configured, "
+        "so this page does not collect a password. Jobs on this computer are not separated by user."
+    )
+    if st.button("Open local workspace", type="primary", key="enter_workspace"):
+        st.session_state["logged_in"] = True
+        st.rerun()
 
 
 def main() -> None:

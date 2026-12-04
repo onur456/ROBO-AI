@@ -9,7 +9,7 @@ from pathlib import Path
 _URDF_MOTION_TYPES = {"revolute", "continuous", "prismatic", "hinge", "slide"}
 _ROBOT_TYPES = {"legged", "manipulator"}
 _IMPULSE_MODES = {"base", "none", "ee"}
-_TASKS = {"stance", "track_ee"}
+_TASKS = {"stance", "track_ee", "walk", "reach", "hold"}
 
 
 def resolve_config_path(path: str | Path) -> Path:
@@ -104,10 +104,20 @@ class RobotProfile:
         self.ee_tracking_limit_m = _optional_float(
             raw, "ee_tracking_limit_m", 0.05 if self.robot_type == "manipulator" else None
         )
+        self.tolerance_m = _optional_float(raw, "tolerance_m", None)
+        if self.tolerance_m is None:
+            self.tolerance_m = self.ee_tracking_limit_m
         self.saturation_frac_limit = _optional_float(
             raw, "saturation_frac_limit", 0.9 if self.robot_type == "manipulator" else None
         )
         self.tau_over_limit_limit = _optional_float(raw, "tau_over_limit_limit", None)
+        listed_xyz = raw.get("target_xyz")
+        self.target_xyz = (
+            [float(value) for value in listed_xyz] if listed_xyz else None
+        )
+        self.ee_body = str(raw.get("ee_body") or "gripper")
+        self.walk_distance_m = _optional_float(raw, "walk_distance_m", None)
+        self.sensor_noise_level = _optional_float(raw, "sensor_noise_level", 0.0) or 0.0
         thresholds = raw.get("outcome_thresholds") or {}
         self.outcome_thresholds = dict(thresholds)
         self.z_threshold = thresholds.get("z_threshold")

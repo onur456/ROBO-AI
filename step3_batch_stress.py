@@ -14,9 +14,16 @@ import numpy as np
 import mujoco
 
 import controllers
-from controllers import JointPDController, make_controller, prepare_controller_spec
+from controllers import (
+    JointPDController,
+    controller_version_of,
+    make_controller,
+    prepare_controller_spec,
+    require_task_support,
+)
 from robot_package import PackageError, validate_profile
 from robot_profile import RobotProfile
+from tasks import HoldPoseTask, make_task, outcome_case, resolve_task_name
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "go2.json"
 PROFILE = RobotProfile(DEFAULT_CONFIG)
@@ -27,6 +34,8 @@ N_SWEEP_EPISODES = 50
 CHUNK_SIZE = 10
 MAX_POOL_WORKERS: int | None = None
 PROGRESS_PATH: str | None = None
+ACTIVE_TASK_NAME = "hold"
+ACTIVE_TASK = HoldPoseTask()
 MAX_STEPS = 1500
 WINDOW_SIZE = 200
 SAG_Z = float(PROFILE.fall_height)
@@ -136,6 +145,12 @@ SCENARIOS = {
 STANCE_CHECK_FRICTION = 0.8
 STANCE_CHECK_FORCE = 0.0
 SEED = 42
+SENSOR_NOISE_LEVEL = 0.0
+SENSOR_NOISE_WHEN_ENABLED = 0.03
+NOMINAL_FRICTION = False
+NOMINAL_BASELINE = False
+ACTIVE_FRICTION_RANGE = FRICTION_RANGE
+ACTIVE_FORCE_RANGE = LATERAL_FORCE_RANGE
 COM_PROBE_FRICTION = 0.8
 COM_PROBE_FORCE = 180.0
 COM_PROBE_OFFSETS = (
@@ -576,6 +591,48 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="JSON file updated with done and total episode counts while the batch runs",
     )
+    parser.add_argument(
+        "--task",
+        choices=("walk", "reach", "hold"),
+        default=None,
+        help=(
+            "Score the episode as a task: walk N meters, reach a point, or hold the pose. "
+            "Omitted means hold, unless the profile task is walk, reach, or hold"
+        ),
+    )
+    parser.add_argument(
+        "--nominal-friction",
+        action="store_true",
+        help="Keep the model's compiled friction instead of sampling mu. Impact force is unchanged.",
+    )
+    parser.add_argument(
+        "--nominal-baseline",
+        action="store_true",
+        help=(
+            "Quick Test baseline. Keep the original mass and joint pose, "
+            "nominal friction, no impact, and no sensor noise."
+        ),
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Run seed. Episode seeds are seed * 1000003 + episode. Default: 42.",
+    )
+    parser.add_argument(
+        "--job-id",
+        default=None,
+        help="Queue job id written into the report.",
+    )
+    parser.add_argument(
+        "--sensor-noise",
+        type=float,
+        default=None,
+        help=(
+            "Std of joint-position observation noise in radians. "
+            "0 disables it. Omitted uses the profile sensor_noise_level, or 0."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -769,11 +826,97 @@ def freejoint_roll_pitch(qpos: np.ndarray) -> tuple[float, float]:
     return roll, pitch
 
 
+def freejoint_yaw(qpos: np.ndarray) -> float:
+    w, x, y, z = (float(qpos[3]), float(qpos[4]), float(qpos[5]), float(qpos[6]))
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def command_hits_limit(command: np.ndarray, limits: np.ndarray) -> np.ndarray:
+    """True where a motor command is outside that actuator's ctrlrange."""
+    raw = np.asarray(command, dtype=float)
+    bounds = np.asarray(limits, dtype=float)
+    return (raw < bounds[:, 0] - 1e-9) | (raw > bounds[:, 1] + 1e-9)
+
+
+def quadruped_safety_reason(
+    z: float,
+    roll: float,
+    pitch: float,
+    upright_count: int,
+    *,
+    contact_z: float,
+    tilt_rad: float,
+    upright_needed: int,
+) -> str | None:
+    """Fall check for one sample of base height and base tilt.
+
+    Height is the same world Z stored as min_z. A value equal to the
+    threshold is still standing: the fall is strict.
+    """
+    if float(z) < float(contact_z):
+        return "contact_z"
+    if abs(float(roll)) > float(tilt_rad) or abs(float(pitch)) > float(tilt_rad):
+        return "tilt"
+    if int(upright_count) >= int(upright_needed):
+        return "upright_hold"
+    return None
+
+
+def foot_ids_in_contact(data: mujoco.MjData, foot_ids: list[int]) -> set[int]:
+    """Foot geoms that currently touch something."""
+    feet = {int(gid) for gid in foot_ids}
+    touching: set[int] = set()
+    for index in range(int(data.ncon)):
+        contact = data.contact[index]
+        for geom_id in (int(contact.geom1), int(contact.geom2)):
+            if geom_id in feet:
+                touching.add(geom_id)
+    return touching
+
+
+def advance_contact_slip(
+    path_m: float,
+    previous_xy: np.ndarray,
+    previous_down: bool,
+    xy: np.ndarray,
+    down: bool,
+) -> tuple[float, np.ndarray, bool]:
+    """Horizontal travel of one foot, counted only while it stays down.
+
+    A foot that is in the air can move without adding to this distance.
+    """
+    moved = float(path_m)
+    if previous_down and down:
+        moved += float(
+            np.linalg.norm(np.asarray(xy, dtype=float) - np.asarray(previous_xy, dtype=float))
+        )
+    return moved, np.array(xy, dtype=float), bool(down)
+
+
+def mean_abs_tracking_error(desired: np.ndarray, actual: np.ndarray) -> float:
+    """Mean absolute joint error between the commanded pose and the measured pose."""
+    return float(np.mean(np.abs(np.asarray(desired, dtype=float) - np.asarray(actual, dtype=float))))
+
+
 def tilt_from_vertical(qpos: np.ndarray) -> float:
     x = float(qpos[4])
     y = float(qpos[5])
     rzz = max(-1.0, min(1.0, 1.0 - 2.0 * (x * x + y * y)))
     return math.acos(rzz)
+
+
+def joint_limit_excess(model: mujoco.MjModel, data: mujoco.MjData) -> float:
+    """How far a limited joint sits outside its range, in radians or meters. Zero when inside."""
+    free = int(mujoco.mjtJoint.mjJNT_FREE)
+    excess = 0.0
+    for joint_id in range(int(model.njnt)):
+        if int(model.jnt_type[joint_id]) == free or not bool(model.jnt_limited[joint_id]):
+            continue
+        adr = int(model.jnt_qposadr[joint_id])
+        lo, hi = model.jnt_range[joint_id]
+        q = float(data.qpos[adr])
+        excess = max(excess, float(lo) - q, q - float(hi), 0.0)
+    return excess
 
 
 def clip_hinge_qpos(model: mujoco.MjModel, data: mujoco.MjData) -> None:
@@ -946,6 +1089,25 @@ def end_effector_body_id(model: mujoco.MjModel) -> int:
     return int(model.nbody - 1)
 
 
+def compiled_sliding_friction(model: mujoco.MjModel, geom_ids: list[int]) -> float:
+    """Sliding coefficient already on the model. Feet follow the floor in the geom list."""
+    chosen = geom_ids[1] if len(geom_ids) > 1 else geom_ids[0]
+    return float(model.geom_friction[int(chosen), 0])
+
+
+def apply_episode_friction(
+    model: mujoco.MjModel,
+    geom_ids: list[int],
+    friction: float,
+    nominal: bool,
+) -> float:
+    """Randomized mu overwrites the contact geoms. Nominal leaves the compiled values."""
+    if nominal:
+        return compiled_sliding_friction(model, geom_ids)
+    set_sliding_friction(model, geom_ids, friction)
+    return float(friction)
+
+
 def set_sliding_friction(model: mujoco.MjModel, geom_ids: list[int], friction: float) -> None:
     for geom_id in geom_ids:
         model.geom_friction[geom_id, 0] = friction
@@ -1037,6 +1199,13 @@ def apply_robot_profile(profile: RobotProfile) -> None:
     FALL_HEIGHT = float(profile.fall_height)
     CONTACT_Z = float(profile.contact_z)
     TILT_FAIL_RAD = math.radians(float(profile.tilt_fail_deg))
+
+
+def activate_task(cli_name: str | None) -> None:
+    """Select the scorer. Hold is the default, so existing stance runs stay on HoldPoseTask."""
+    global ACTIVE_TASK_NAME, ACTIVE_TASK
+    ACTIVE_TASK_NAME = resolve_task_name(cli_name, getattr(PROFILE, "task", None))
+    ACTIVE_TASK = make_task(ACTIVE_TASK_NAME, PROFILE)
 
 
 def _motion_joint_names(model: mujoco.MjModel) -> list[str]:
@@ -1289,6 +1458,141 @@ def joint_observation(
     return {"q": q_obs, "v": v_obs, "time": float(data.time)}
 
 
+def actuator_command_kind(model: mujoco.MjModel) -> str:
+    """Torque motor versus position servo. The command units have to match."""
+    if int(model.nu) <= 0:
+        return "torque"
+    none = int(mujoco.mjtBias.mjBIAS_NONE)
+    if all(int(model.actuator_biastype[i]) == none for i in range(int(model.nu))):
+        return "torque"
+    return "position"
+
+
+def actuator_point_jacobian(
+    model: mujoco.MjModel, data: mujoco.MjData, body_id: int
+) -> np.ndarray:
+    """Translational Jacobian of a body, one column per actuator.
+
+    Tendon actuators are left at zero. Their transmission id is not a joint id,
+    and treating it as one copies another joint's column into the gripper.
+    """
+    jacp = np.zeros((3, int(model.nv)))
+    mujoco.mj_jacBody(model, data, jacp, None, int(body_id))
+    jac = np.zeros((3, int(model.nu)))
+    for index, dof in enumerate(actuator_qvel_index(model)):
+        if int(dof) >= 0:
+            jac[:, index] = jacp[:, int(dof)]
+    return jac
+
+
+def _arm_hinges(model: mujoco.MjModel) -> list[tuple[int, int, float, float]]:
+    """Limited hinge joints, skipping the gripper fingers."""
+    hinge = int(mujoco.mjtJoint.mjJNT_HINGE)
+    rows: list[tuple[int, int, float, float]] = []
+    for joint_id in range(int(model.njnt)):
+        if int(model.jnt_type[joint_id]) != hinge or not bool(model.jnt_limited[joint_id]):
+            continue
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint_id) or ""
+        if "finger" in name:
+            continue
+        lo, hi = model.jnt_range[joint_id]
+        rows.append((joint_id, int(model.jnt_qposadr[joint_id]), float(lo), float(hi)))
+    return rows
+
+
+def minimum_hand_gap(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    target_xyz: np.ndarray,
+    *,
+    restarts: int = 8,
+    steps: int = 80,
+    seed: int = 0,
+) -> float:
+    """Closest the hand body gets to a point while every arm hinge stays in range.
+
+    The search is inverse kinematics from the current pose and from random poses.
+    It does not run the reach controller. A gap above the tolerance is outside
+    the hand workspace of this model.
+    """
+    saved_q = np.array(data.qpos, copy=True)
+    saved_v = np.array(data.qvel, copy=True)
+    hinges = _arm_hinges(model)
+    body = end_effector_body_id(model)
+    target = np.asarray(target_xyz, dtype=float)
+    rng = np.random.default_rng(int(seed))
+
+    def project(qpos: np.ndarray) -> np.ndarray:
+        out = np.array(qpos, dtype=float)
+        for _joint, adr, lo, hi in hinges:
+            out[adr] = min(max(float(out[adr]), lo), hi)
+        return out
+
+    def solve(start: np.ndarray) -> float:
+        qpos = project(start)
+        best = 1e9
+        for _ in range(int(steps)):
+            data.qpos[:] = qpos
+            mujoco.mj_forward(model, data)
+            error = target - np.array(data.xpos[body], dtype=float)
+            dist = float(np.linalg.norm(error))
+            if dist < best:
+                best = dist
+            if dist < 1e-4:
+                break
+            jacp = np.zeros((3, int(model.nv)))
+            mujoco.mj_jacBody(model, data, jacp, None, body)
+            jac = np.column_stack([jacp[:, adr] for _joint, adr, _lo, _hi in hinges])
+            delta = jac.T @ np.linalg.solve(jac @ jac.T + 1e-3 * np.eye(3), error)
+            step_q = np.zeros_like(qpos)
+            for column, (_joint, adr, _lo, _hi) in enumerate(hinges):
+                step_q[adr] = delta[column]
+            norm = float(np.linalg.norm(step_q))
+            if norm > 0.25:
+                step_q *= 0.25 / norm
+            qpos = project(qpos + step_q)
+        return best
+
+    try:
+        starts = [np.array(saved_q, copy=True)]
+        for _ in range(int(restarts)):
+            guess = np.array(saved_q, copy=True)
+            for _joint, adr, lo, hi in hinges:
+                guess[adr] = float(rng.uniform(lo, hi))
+            starts.append(guess)
+        return min(solve(start) for start in starts)
+    finally:
+        data.qpos[:] = saved_q
+        data.qvel[:] = saved_v
+        mujoco.mj_forward(model, data)
+
+
+def _task_action_for_step(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    step: int,
+    q_target: np.ndarray,
+) -> dict:
+    """Task goal plus the measured state the controller is allowed to read."""
+    action = dict(ACTIVE_TASK.get_target_action(step))
+    action["q"] = np.asarray(q_target, dtype=float)
+    base_xy = body_planar_xy(model, data)
+    action["base_x"] = float(base_xy[0])
+    action["base_y"] = float(base_xy[1])
+    action["base_yaw"] = freejoint_yaw(data.qpos) if root_is_free(model) else 0.0
+    if ACTIVE_TASK_NAME != "reach":
+        return action
+    body_name = str(action.get("body") or "gripper")
+    body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+    if int(body_id) < 0:
+        body_id = end_effector_body_id(model)
+    action["body_id"] = int(body_id)
+    action["ee_pos"] = np.array(data.xpos[int(body_id)], dtype=float)
+    action["jacobian"] = actuator_point_jacobian(model, data, int(body_id))
+    action["command"] = actuator_command_kind(model)
+    return action
+
+
 def command_from_controller(
     model: mujoco.MjModel,
     data: mujoco.MjData,
@@ -1302,10 +1606,14 @@ def command_from_controller(
     bias_q: float,
     gravity_ff: bool = False,
     ff_ctrl: np.ndarray | None = None,
+    task_action=None,
 ) -> np.ndarray:
     obs = joint_observation(model, data, rng, noise_q, noise_v, bias_q)
     label = getattr(controller, "name", None) or type(controller).__name__
-    raw_cmd = controller.act(obs, step, dt, target_qpos)
+    payload = target_qpos if task_action is None else task_action
+    if isinstance(payload, dict) and not getattr(controller, "accepts_task_action", False):
+        payload = np.asarray(payload.get("q", target_qpos), dtype=float)
+    raw_cmd = controller.act(obs, step, dt, payload)
     try:
         cmd = np.asarray(raw_cmd, dtype=float).reshape(-1)
     except (TypeError, ValueError) as exc:
@@ -1542,6 +1850,14 @@ def apply_model_factor(
         apply_torque_limit(model, float(factor.get("scale", 1.0)))
 
 
+def resolved_sensor_noise(factor: dict | None, level: float) -> tuple[float, float]:
+    """Observation noise. A noise factor wins. Otherwise the run level applies to joint position only."""
+    cfg = control_from_factor(factor)
+    if factor and factor.get("kind") == "noise":
+        return float(cfg["noise_q"]), float(cfg["noise_v"])
+    return max(0.0, float(level)), 0.0
+
+
 def control_from_factor(factor: dict | None) -> dict:
     cfg = {
         "delay": 0,
@@ -1647,8 +1963,7 @@ def simulate_episode(
 ) -> dict:
     cfg = control_from_factor(factor)
     delay = max(0, int(cfg["delay"]))
-    noise_q = float(cfg["noise_q"])
-    noise_v = float(cfg["noise_v"])
+    noise_q, noise_v = resolved_sensor_noise(factor, SENSOR_NOISE_LEVEL)
     clip_ctrl = bool(cfg["clip_ctrl"])
     hold = max(1, int(cfg["hold"]))
     bias_q = float(cfg["bias_q"])
@@ -1680,22 +1995,46 @@ def simulate_episode(
     )
 
     try:
-        model.body_mass[torso_body_id] = orig_mass * float(pert["mass_scale"])
+        requested_friction = float(friction)
+        requested_force = float(lateral_force)
+        mass_sampled = float(pert["mass_scale"])
+        model.body_mass[torso_body_id] = orig_mass * mass_sampled
+        applied_mass_scale = (
+            float(model.body_mass[torso_body_id]) / orig_mass if orig_mass else 1.0
+        )
         mujoco.mj_setConst(model, data)
         reset_to_stance(model, data)
+        joint_sampled = np.asarray(pert["joint_jitter"], dtype=float).reshape(-1)
+        joint_applied = np.zeros(joint_sampled.shape, dtype=float)
         if jitter:
-            jitter_vec = np.asarray(pert["joint_jitter"], dtype=float)
-            for i, adr in enumerate(actuator_qpos_index(model)):
-                if int(adr) < 0 or i >= jitter_vec.size:
+            addresses = list(actuator_qpos_index(model))
+            before_q: list[float | None] = []
+            for i, adr in enumerate(addresses):
+                if int(adr) < 0 or i >= joint_sampled.size:
+                    before_q.append(None)
                     continue
-                data.qpos[int(adr)] = float(data.qpos[int(adr)]) + float(jitter_vec[i])
+                before_q.append(float(data.qpos[int(adr)]))
+                data.qpos[int(adr)] = before_q[-1] + float(joint_sampled[i])
             clip_hinge_qpos(model, data)
-        set_sliding_friction(model, friction_geoms, friction)
+            for i, adr in enumerate(addresses):
+                if before_q[i] is None:
+                    continue
+                joint_applied[i] = float(data.qpos[int(adr)]) - float(before_q[i])
+        friction = apply_episode_friction(
+            model, friction_geoms, requested_friction, NOMINAL_FRICTION
+        )
         mujoco.mj_forward(model, data)
         z_start = body_height(model, data)
         key_ctrl = np.array(data.ctrl, copy=True)
         feet = list(foot_ids) if foot_ids else find_foot_geom_ids(model)
         body_xy0 = body_planar_xy(model, data)
+        distance_m = 0.0
+        deviation_m = 0.0
+        q_sum = None
+        q_sumsq = None
+        q_count = 0
+        joint_limit_steps = 0
+        max_joint_limit_excess = 0.0
         foot_rel0 = {
             gid: np.array(data.geom_xpos[gid][:2], dtype=float) - body_xy0
             for gid in feet
@@ -1741,6 +2080,15 @@ def simulate_episode(
         applied_ff = np.array(key_ctrl, copy=True) if keyframe_ff else ff_ctrl
         foot_slip_max = 0.0
         foot_slip_world_max = 0.0
+        contact_path = {gid: 0.0 for gid in feet}
+        foot_xy_prev = {
+            gid: np.array(data.geom_xpos[gid][:2], dtype=float) for gid in feet
+        }
+        down0 = foot_ids_in_contact(data, feet)
+        foot_down_prev = {gid: gid in down0 for gid in feet}
+        min_z_step = 0
+        min_z_pos = np.array(data.qpos[:3], dtype=float)
+        min_z_roll, min_z_pitch, _ = body_roll_pitch_tilt(model, data)
         z_ref = (
             STANCE_THRESH.get("z_ref") or STANCE_REF["z"] or PROFILE.target_height
             if stance_ref_z is None
@@ -1795,6 +2143,9 @@ def simulate_episode(
             policy.reset()
 
         for step in range(1, MAX_STEPS + 1):
+            task_action = _task_action_for_step(
+                model, data, step, q_target
+            )
             if last_desired is None or (step - 1) % hold == 0:
                 last_desired = command_from_controller(
                     model,
@@ -1809,6 +2160,7 @@ def simulate_episode(
                     bias_q + drift_q * (step - 1),
                     gravity_ff=gravity_ff,
                     ff_ctrl=applied_ff,
+                    task_action=task_action,
                 )
             ctrl_buf.append(np.array(last_desired, copy=True))
             raw = np.array(ctrl_buf[0], copy=True)
@@ -1816,9 +2168,7 @@ def simulate_episode(
             max_abs_ctrl_raw = max(max_abs_ctrl_raw, float(np.max(np.abs(raw))))
             util = float(np.max(np.abs(raw) / np.maximum(limit_abs, 1e-9)))
             max_util_raw = max(max_util_raw, util)
-            exceeded = np.any(raw < limits[:, 0] - 1e-9) | np.any(
-                raw > limits[:, 1] + 1e-9
-            )
+            exceeded = bool(np.any(command_hits_limit(raw, limits)))
             np.clip(data.ctrl, limits[:, 0], limits[:, 1], out=data.ctrl)
             applied_util = np.abs(data.ctrl) / np.maximum(limit_abs, 1e-9)
             if bool(exceeded) or float(np.max(applied_util)) >= 1.0 - 1e-6:
@@ -1844,7 +2194,12 @@ def simulate_episode(
             z = body_height(model, data)
             roll, pitch, tilt = body_roll_pitch_tilt(model, data)
             speed = body_speed(model, data)
-            min_z = min(min_z, z)
+            if z < min_z:
+                min_z = z
+                min_z_step = step
+                min_z_pos = np.array(data.qpos[:3], dtype=float)
+                min_z_roll = float(roll)
+                min_z_pitch = float(pitch)
             max_abs_roll = max(max_abs_roll, abs(roll))
             max_abs_pitch = max(max_abs_pitch, abs(pitch))
             max_tilt = max(max_tilt, tilt)
@@ -1854,9 +2209,29 @@ def simulate_episode(
                     ee_tracking_error,
                     float(np.linalg.norm(np.array(data.xpos[ee_body_id], dtype=float) - ee_origin)),
                 )
+            limit_excess = joint_limit_excess(model, data)
+            max_joint_limit_excess = max(max_joint_limit_excess, limit_excess)
+            if limit_excess > 1e-6:
+                joint_limit_steps += 1
+            q_now = read_actuated_qpos(model, data)
+            if q_sum is None:
+                q_sum = np.zeros_like(q_now)
+                q_sumsq = np.zeros_like(q_now)
+            q_sum = q_sum + q_now
+            q_sumsq = q_sumsq + q_now * q_now
+            q_count += 1
             body_xy = body_planar_xy(model, data)
+            delta_xy = body_xy - body_xy0
+            distance_m = float(delta_xy[0])
+            deviation_m = max(deviation_m, abs(float(delta_xy[1])))
+            # foot_slip_m is the largest change in a foot's horizontal position
+            # relative to the body since the start. A normal step moves the foot
+            # in that frame, so this number mixes the gait with any sliding.
+            # contact_slip_m below counts world horizontal travel only while
+            # that foot geom stays in contact.
             slip_now = 0.0
             rels = []
+            down_now = foot_ids_in_contact(data, feet)
             for gid in feet:
                 xy = np.array(data.geom_xpos[gid][:2], dtype=float)
                 rel = xy - body_xy
@@ -1865,6 +2240,13 @@ def simulate_episode(
                     foot_slip_world_max, float(np.linalg.norm(xy - (foot_rel0[gid] + body_xy0)))
                 )
                 rels.append(rel.tolist())
+                contact_path[gid], foot_xy_prev[gid], foot_down_prev[gid] = advance_contact_slip(
+                    contact_path[gid],
+                    foot_xy_prev[gid],
+                    foot_down_prev[gid],
+                    xy,
+                    gid in down_now,
+                )
             foot_slip_max = max(foot_slip_max, slip_now)
             zs.append(z)
             ys.append(float(data.qpos[1]))
@@ -1907,19 +2289,38 @@ def simulate_episode(
                 getattr(PROFILE, "task", None),
                 getattr(PROFILE, "robot_type", "legged"),
             ):
-                if z < CONTACT_Z:
-                    reason = "contact_z"
-                elif abs(roll) > TILT_FAIL_RAD or abs(pitch) > TILT_FAIL_RAD:
-                    reason = "tilt"
-                elif upright_count >= upright_needed:
-                    reason = "upright_hold"
+                reason = quadruped_safety_reason(
+                    z,
+                    roll,
+                    pitch,
+                    upright_count,
+                    contact_z=CONTACT_Z,
+                    tilt_rad=TILT_FAIL_RAD,
+                    upright_needed=upright_needed,
+                )
             if reason is not None:
-                fail_step = step
-                fail_reason = reason
-                break
+                if fail_step is None:
+                    fail_step = step
+                    fail_reason = reason
+                if ACTIVE_TASK_NAME != "walk":
+                    break
     finally:
+        # mj_setConst rebuilds constants at qpos0 and clears qpos. Keep the pose
+        # the episode actually finished in, so the reach score reads that hand.
+        qpos_end = np.array(data.qpos, copy=True)
+        qvel_end = np.array(data.qvel, copy=True)
+        act_end = np.array(data.act, copy=True) if int(model.na) else None
+        ctrl_end = np.array(data.ctrl, copy=True)
+        time_end = float(data.time)
         model.body_mass[torso_body_id] = orig_mass
         mujoco.mj_setConst(model, data)
+        data.qpos[:] = qpos_end
+        data.qvel[:] = qvel_end
+        if act_end is not None and act_end.size:
+            data.act[:] = act_end
+        data.ctrl[:] = ctrl_end
+        data.time = time_end
+        mujoco.mj_forward(model, data)
 
     written = {
         geom_id: float(model.geom_friction[geom_id, 0]) for geom_id in friction_geoms
@@ -1944,6 +2345,11 @@ def simulate_episode(
     task = getattr(PROFILE, "task", None)
     sat_frac = (sat_steps / len(zs)) if zs else 0.0
     track_ee = uses_ee_failure(task, robot_type)
+    if ACTIVE_TASK_NAME in ("walk", "reach"):
+        # The Go2 standing-height file scores hold. Walk and reach keep fall / saturation only.
+        z_thr = None
+        slip_thr = None
+        track_ee = False
     outcome = classify_episode_outcome(
         fall=fall,
         z_after_settle=z_after_settle,
@@ -1955,7 +2361,9 @@ def simulate_episode(
         robot_type=robot_type,
         task=task,
         ee_tracking_error=ee_tracking_error if track_ee else None,
-        ee_limit=getattr(PROFILE, "ee_tracking_limit_m", None),
+        ee_limit=None
+        if ACTIVE_TASK_NAME == "reach"
+        else getattr(PROFILE, "ee_tracking_limit_m", None),
         saturation_frac=sat_frac,
         saturation_frac_limit=getattr(PROFILE, "saturation_frac_limit", None),
         max_tau_over_limit=float(max_tau_over_limit),
@@ -1967,17 +2375,91 @@ def simulate_episode(
     failed = bool(outcome["failed"])
     if fail_reason in ("stance_loss", "ee_tracking_error", "torque_saturation"):
         fail_step = int(measure_step)
+    ee_target_distance = None
+    ee_pos = None
+    target_xyz = None
+    if ACTIVE_TASK_NAME == "reach":
+        goal = ACTIVE_TASK.get_target_action(0)
+        body_name = str(goal.get("body") or "gripper")
+        body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+        if int(body_id) < 0:
+            body_id = end_effector_body_id(model)
+        ee_pos = np.array(data.xpos[int(body_id)], dtype=float)
+        target_xyz = np.asarray(goal.get("xyz") or [0.0, 0.0, 0.0], dtype=float)
+        ee_target_distance = float(np.linalg.norm(ee_pos - target_xyz))
+    joint_position_variance = 0.0
+    if q_count > 0 and q_sum is not None and q_sumsq is not None:
+        mean_q = q_sum / float(q_count)
+        variance = q_sumsq / float(q_count) - mean_q * mean_q
+        joint_position_variance = float(np.mean(np.maximum(variance, 0.0)))
+    duration_s = float(len(zs)) * dt
+    contact_slip_m = max(contact_path.values()) if contact_path else 0.0
+    safety_failure = bool(failed)
+    safety_failure_reason = "" if not safety_failure else str(fail_reason or "safety")
+    task_success, task_failure_reason = ACTIVE_TASK.evaluate(
+        {
+            "min_z": float(min_z),
+            "z_end": float(zs[-1]) if zs else float(z_start),
+            "z_settle": float(z_after_settle),
+            "stance_ref_z": None if z_ref is None else float(z_ref),
+            "max_abs_roll": float(max_abs_roll),
+            "max_abs_pitch": float(max_abs_pitch),
+            "max_tilt": float(max_tilt),
+            "distance_m": float(distance_m),
+            "deviation_m": float(deviation_m),
+            "ee_target_distance": ee_target_distance,
+            "joint_position_variance": joint_position_variance,
+        }
+    )
     metrics = {
         "episode": int(episode),
         "seed": int(pert["seed"]),
         "friction": float(friction),
         "lateral_force": float(lateral_force),
+        "sensor_noise_level": float(noise_q),
         "impulse_start": impulse_start,
         "impulse_end": impulse_end,
         "mass_scale": float(pert["mass_scale"]),
         "joint_jitter_rms": float(np.sqrt(np.mean(np.square(pert["joint_jitter"])))),
         "failed": failed,
         "fail_reason": fail_reason,
+        "safety_failure": safety_failure,
+        "safety_failure_reason": safety_failure_reason,
+        "task_success": bool(task_success),
+        "task_failure_reason": task_failure_reason,
+        "outcome": outcome_case(bool(task_success), safety_failure),
+        "performance_metrics": {
+            "distance_m": float(distance_m),
+            "deviation_m": float(deviation_m),
+            "duration_s": duration_s,
+            "mean_forward_velocity_m_s": (
+                float(distance_m) / duration_s if duration_s > 0.0 else 0.0
+            ),
+            "foot_slip_m": float(foot_slip_max),
+            "contact_slip_m": float(contact_slip_m),
+            "max_abs_roll": float(max_abs_roll),
+            "max_abs_pitch": float(max_abs_pitch),
+            "fall": bool(fall),
+            "ee_pos": None if ee_pos is None else [float(value) for value in ee_pos],
+            "target_xyz": None if target_xyz is None else [float(value) for value in target_xyz],
+            "tolerance_m": (
+                float(ACTIVE_TASK.tolerance_m)
+                if getattr(ACTIVE_TASK, "tolerance_m", None) is not None
+                else None
+            ),
+            "ee_target_distance": None
+            if ee_target_distance is None
+            else float(ee_target_distance),
+            "joint_position_variance": float(joint_position_variance),
+            "joint_limit_steps": int(joint_limit_steps),
+            "max_joint_limit_excess": float(max_joint_limit_excess),
+            "saturation_frac": float(sat_frac),
+            "min_z": float(min_z),
+            "min_z_step": int(min_z_step),
+            "min_z_pos": [float(value) for value in min_z_pos],
+            "min_z_roll": float(min_z_roll),
+            "min_z_pitch": float(min_z_pitch),
+        },
         "fail_fall": fall,
         "fail_tilt": tilt_fail,
         "fail_stance_loss": stance_loss,
@@ -1991,6 +2473,11 @@ def simulate_episode(
         "sag_below_0_20": sag_below,
         "sag_step": sag_step,
         "min_z": float(min_z),
+        "min_z_step": int(min_z_step),
+        "min_z_pos": [float(value) for value in min_z_pos],
+        "min_z_roll": float(min_z_roll),
+        "min_z_pitch": float(min_z_pitch),
+        "contact_slip_m": float(contact_slip_m),
         "z_after_settle": z_after_settle,
         "z_settle": float(z_after_settle),
         "min_z_after_settle": min_z_after_settle,
@@ -2040,6 +2527,36 @@ def simulate_episode(
         "foot_rel": foot_rel_trace,
         "final_z": float(zs[-1]) if zs else float(z_start),
     }
+    from domain_randomization import episode_domain
+
+    active_friction = None if NOMINAL_FRICTION else tuple(ACTIVE_FRICTION_RANGE)
+    active_force = tuple(ACTIVE_FORCE_RANGE)
+    result["applied_lateral_force"] = float(applied_force_y)
+    result["domain"] = episode_domain(
+        experiment_seed=int(SEED),
+        episode=int(episode),
+        episode_seed=int(pert["seed"]),
+        friction_enabled=not bool(NOMINAL_FRICTION),
+        friction_requested=requested_friction,
+        friction_applied=float(friction),
+        friction_bounds=tuple(FRICTION_RANGE) if active_friction is None else active_friction,
+        force_requested=requested_force,
+        force_applied=float(applied_force_y),
+        force_bounds=active_force,
+        impact_supported=str(impulse_mode) != "none",
+        friction_supported=bool(friction_geoms),
+        timing_enabled=bool(jitter),
+        impulse_start=int(impulse_start),
+        impulse_end=int(impulse_end),
+        mass_enabled=bool(jitter),
+        mass_sampled=mass_sampled,
+        mass_applied=float(applied_mass_scale),
+        joint_enabled=bool(jitter),
+        joint_sampled=joint_sampled.tolist(),
+        joint_applied=joint_applied.tolist(),
+        position_noise_std=float(noise_q),
+        velocity_noise_std=float(noise_v),
+    )
     if window is not None:
         result["window"] = list(window)
     return result
@@ -2649,6 +3166,7 @@ def run_stress_batch(
     keep_windows: bool,
     factor: dict | None = None,
     controller_name: str | None = None,
+    jitter: bool = True,
 ) -> dict:
     episodes: list[dict] = []
     failed_episodes: list[dict] = []
@@ -2681,7 +3199,7 @@ def run_stress_batch(
             kp,
             kd,
             episode=int(episode),
-            jitter=True,
+            jitter=bool(jitter),
             keep_window=keep_windows,
             record_trace=False,
             factor=factor,
@@ -2812,9 +3330,14 @@ def summarize_episode_lists(
 
 def sample_uniform(rng: np.random.Generator, bounds: tuple[float, float]) -> float:
     lo, hi = float(bounds[0]), float(bounds[1])
+    if not math.isfinite(lo) or not math.isfinite(hi) or hi < lo:
+        raise ValueError(f"Invalid randomization bounds: {lo} to {hi}")
     if abs(hi - lo) <= 1e-15:
         return lo
-    return float(rng.uniform(lo, hi))
+    drawn = float(rng.uniform(lo, hi))
+    if not math.isfinite(drawn) or drawn < lo - 1e-9 or drawn > hi + 1e-9:
+        raise ValueError(f"Randomization sample {drawn} is outside {lo} to {hi}")
+    return drawn
 
 
 def generate_episode_specs(
@@ -2823,17 +3346,14 @@ def generate_episode_specs(
     friction_range: tuple[float, float] | None = None,
     force_range: tuple[float, float] | None = None,
 ) -> list[tuple[int, float, float]]:
-    mu_range = friction_range or FRICTION_RANGE
-    fy_range = force_range or LATERAL_FORCE_RANGE
-    rng = np.random.default_rng(seed)
-    return [
-        (
-            episode,
-            sample_uniform(rng, mu_range),
-            sample_uniform(rng, fy_range),
-        )
-        for episode in range(1, n_episodes + 1)
-    ]
+    from domain_randomization import sample_friction_force_stream
+
+    return sample_friction_force_stream(
+        n_episodes,
+        seed,
+        FRICTION_RANGE if friction_range is None else friction_range,
+        LATERAL_FORCE_RANGE if force_range is None else force_range,
+    )
 
 
 def split_chunks(
@@ -2844,9 +3364,20 @@ def split_chunks(
 
 
 def _run_chunk(payload: dict) -> dict:
+    global SENSOR_NOISE_LEVEL, NOMINAL_FRICTION, SEED
+    global ACTIVE_FRICTION_RANGE, ACTIVE_FORCE_RANGE
+    SENSOR_NOISE_LEVEL = max(0.0, float(payload.get("sensor_noise_level") or 0.0))
+    NOMINAL_FRICTION = bool(payload.get("nominal_friction"))
+    if payload.get("friction_range"):
+        ACTIVE_FRICTION_RANGE = tuple(float(v) for v in payload["friction_range"])
+    if payload.get("force_range"):
+        ACTIVE_FORCE_RANGE = tuple(float(v) for v in payload["force_range"])
+    if payload.get("seed") is not None:
+        SEED = int(payload["seed"])
     controllers.apply_import_root(payload.get("controller_import_root"))
     if payload.get("config_path"):
         apply_robot_profile(RobotProfile(payload["config_path"]))
+    activate_task(payload.get("task_name"))
     model = load_robot_model(MODEL_PATH, announce=False)
     data = mujoco.MjData(model)
     floor_id = find_floor_geom_id(model)
@@ -2877,6 +3408,7 @@ def _run_chunk(payload: dict) -> dict:
         bool(payload["keep_windows"]),
         factor=factor,
         controller_name=payload.get("controller") or ACTIVE_CONTROLLER,
+        jitter=bool(payload.get("jitter", True)),
     )
 
 
@@ -2953,6 +3485,7 @@ def run_stress_batch_parallel(
     keep_windows: bool,
     target_qpos: np.ndarray,
     factor: dict | None = None,
+    jitter: bool = True,
 ) -> dict:
     chunks = split_chunks(specs, CHUNK_SIZE)
     n_workers = pool_worker_count(len(chunks))
@@ -2973,6 +3506,13 @@ def run_stress_batch_parallel(
             "controller": controller_spec,
             "controller_import_root": import_root,
             "config_path": str(PROFILE.config_path),
+            "task_name": ACTIVE_TASK_NAME,
+            "sensor_noise_level": float(SENSOR_NOISE_LEVEL),
+            "nominal_friction": bool(NOMINAL_FRICTION),
+            "jitter": bool(jitter),
+            "friction_range": [float(v) for v in ACTIVE_FRICTION_RANGE],
+            "force_range": [float(v) for v in ACTIVE_FORCE_RANGE],
+            "seed": int(SEED),
         }
         for chunk in chunks
     ]
@@ -3266,6 +3806,14 @@ def print_batch_rates(prefix: str, batch: dict) -> None:
         f"reasons: {reason_txt}"
         + (f"  t={batch['elapsed_s']:.2f}s" if batch.get("elapsed_s") is not None else "")
     )
+    counts = task_report_counts(batch.get("episodes") or [])
+    if counts:
+        print(
+            f"{prefix}task_success={counts['n_task_success']}/{n}"
+            f"={counts['task_success_rate'] * 100:.1f}%  "
+            f"safety_failure={counts['n_safety_failure']}/{n}"
+            f"={counts['safety_failure_rate'] * 100:.1f}%"
+        )
 
 
 def grid_row_from_batch(mu: float, fy: float, batch: dict, meta: dict) -> dict:
@@ -4063,6 +4611,53 @@ def print_main_batch_summary(
     print(f"survived, lateral force: {format_stats(survived_force_stats)}")
 
 
+def task_report_counts(episodes: list[dict]) -> dict:
+    """Separate task success from safety failures. Wilson stays on each count."""
+    n = len(episodes)
+    if n == 0 or "task_success" not in episodes[0]:
+        return {}
+    n_task = sum(1 for ep in episodes if ep.get("task_success"))
+    n_safety = sum(1 for ep in episodes if ep.get("safety_failure"))
+    cases = [str(ep.get("outcome") or outcome_case(bool(ep.get("task_success")), bool(ep.get("safety_failure")))) for ep in episodes]
+    return {
+        "n_task_success": int(n_task),
+        "task_success_rate": n_task / n,
+        "task_success_ci95": list(wilson_ci(n_task, n)),
+        "n_safety_failure": int(n_safety),
+        "safety_failure_rate": n_safety / n,
+        "safety_failure_ci95": list(wilson_ci(n_safety, n)),
+        "n_success": cases.count("success"),
+        "n_task_only": cases.count("task_only"),
+        "n_safety_only": cases.count("safety_only"),
+        "n_both": cases.count("both"),
+        "failed_means": "safety_failure. task_success is a separate field.",
+    }
+
+
+def stamp_report_episodes(report: dict) -> None:
+    """Copy the batch identity onto each episode. A blank version stays unknown."""
+    version = report.get("controller_version")
+    if not isinstance(version, str) or not version.strip():
+        version = "unknown"
+    identity = {
+        "controller": report.get("controller"),
+        "controller_version": version,
+        "controller_configuration": report.get("controller_configuration")
+        or {"kp": report.get("kp"), "kd": report.get("kd")},
+        "robot_model": report.get("robot_model"),
+        "simulator": report.get("simulator"),
+        "run_seed": report.get("seed"),
+        "job_id": report.get("job_id"),
+        "model_sha256": report.get("model_sha256"),
+    }
+    for episode in report.get("episodes") or []:
+        if not isinstance(episode, dict):
+            continue
+        for key, value in identity.items():
+            if episode.get(key) in (None, ""):
+                episode[key] = value
+
+
 def report_from_batch(
     pd_name: str,
     run_mode: str,
@@ -4093,6 +4688,7 @@ def report_from_batch(
         "n_stance_loss": int(batch.get("n_stance_loss") or 0),
         "stance_loss_rate": float(batch.get("stance_loss_rate") or 0.0),
         "episodes": batch.get("episodes") or [],
+        **task_report_counts(batch.get("episodes") or []),
         "run_mode": run_mode,
         "mode": pd_name,
         "pd": pd_name,
@@ -5336,10 +5932,67 @@ def run_torque_limit_test(
     return payload
 
 
+def _model_sha256(path) -> str | None:
+    from domain_randomization import file_sha256
+
+    return file_sha256(path)
+
+
+def experiment_metadata(
+    scenario: dict,
+    n_episodes: int,
+    kp: float,
+    kd: float,
+    controller_version,
+    job_id: str | None,
+) -> dict:
+    """Identity of one batch. Existing failure counts are left untouched."""
+    tolerance = getattr(ACTIVE_TASK, "tolerance_m", None)
+    friction_range = None if NOMINAL_FRICTION else list(scenario["friction_range"])
+    version = controller_version if isinstance(controller_version, str) and controller_version.strip() else "unknown"
+    return {
+        "job_id": job_id,
+        "robot_model": MODEL_PATH,
+        "simulator": f"MuJoCo {mujoco.__version__}",
+        "mission": ACTIVE_TASK_NAME,
+        "task": getattr(PROFILE, "task", None),
+        "controller": ACTIVE_CONTROLLER,
+        "controller_version": version,
+        "controller_configuration": {"kp": float(kp), "kd": float(kd)},
+        "config_path": str(getattr(PROFILE, "config_path", "")),
+        "target_xyz": getattr(PROFILE, "target_xyz", None),
+        "walk_distance_m": getattr(PROFILE, "walk_distance_m", None),
+        "tolerance_m": None if tolerance is None else float(tolerance),
+        "friction_configuration": {
+            "nominal": bool(NOMINAL_FRICTION),
+            "range": friction_range,
+        },
+        "sensor_noise_level": float(SENSOR_NOISE_LEVEL),
+        "model_sha256": _model_sha256(MODEL_PATH),
+        "external_force_configuration": {
+            "range": list(scenario["lateral_force_range"]),
+        },
+        "episode_count": int(n_episodes),
+        "seed": int(SEED),
+        "kp": float(kp),
+        "kd": float(kd),
+    }
+
+
 def main() -> None:
     global ACTIVE_CONTROLLER, REPORT_PATH, MAX_POOL_WORKERS, PROGRESS_PATH
+    global SENSOR_NOISE_LEVEL, NOMINAL_FRICTION, SEED, NOMINAL_BASELINE
+    global ACTIVE_FRICTION_RANGE, ACTIVE_FORCE_RANGE
     args = parse_args()
+    if args.seed is not None:
+        SEED = int(args.seed)
     apply_robot_profile(RobotProfile(args.config))
+    activate_task(args.task)
+    NOMINAL_FRICTION = bool(args.nominal_friction)
+    if args.sensor_noise is not None:
+        SENSOR_NOISE_LEVEL = max(0.0, float(args.sensor_noise))
+    else:
+        SENSOR_NOISE_LEVEL = max(0.0, float(getattr(PROFILE, "sensor_noise_level", 0.0) or 0.0))
     if args.report:
         REPORT_PATH = Path(args.report)
     if args.compare:
@@ -5360,10 +6013,30 @@ def main() -> None:
     run_mode = args.mode
     pd_name = args.pd
     scenario = SCENARIOS[args.scenario]
+    NOMINAL_BASELINE = bool(args.nominal_baseline)
+    if NOMINAL_BASELINE:
+        NOMINAL_FRICTION = True
+        SENSOR_NOISE_LEVEL = 0.0
+        scenario = dict(scenario)
+        scenario["lateral_force_range"] = (0.0, 0.0)
+    ACTIVE_FRICTION_RANGE = tuple(float(v) for v in scenario["friction_range"])
+    ACTIVE_FORCE_RANGE = tuple(float(v) for v in scenario["lateral_force_range"])
     ref_kp, ref_kd = resolve_pd(PROFILE, "baseline")
     main_kp, main_kd = resolve_pd(PROFILE, pd_name)
     ACTIVE_CONTROLLER, _import_root = prepare_controller_spec(str(args.controller))
-    make_controller(ACTIVE_CONTROLLER, main_kp, main_kd)
+    if (
+        ACTIVE_TASK_NAME in ("walk", "reach")
+        and str(args.controller) in ("pd", "stance_shift")
+    ):
+        ACTIVE_CONTROLLER = ACTIVE_TASK_NAME
+    controller_version = None
+    try:
+        policy = make_controller(ACTIVE_CONTROLLER, main_kp, main_kd)
+        controller_version = controller_version_of(policy)
+        require_task_support(policy, ACTIVE_TASK_NAME)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        raise SystemExit(2)
 
     try:
         model = load_robot_model(MODEL_PATH)
@@ -5416,6 +6089,7 @@ def main() -> None:
         f"robot_type: {PROFILE.robot_type}  impulse_mode: {PROFILE.impulse_mode}"
     )
     print(f"task: {PROFILE.task}  package_version: {PROFILE.package_version}")
+    print(f"mission: {ACTIVE_TASK_NAME}")
     n_episodes = max(1, int(args.episodes))
     print(
         f"seed={SEED}  N_ENVS={N_ENVS}  CHUNK_SIZE={CHUNK_SIZE}  "
@@ -5586,6 +6260,7 @@ def main() -> None:
             main_kd,
             True,
             target_qpos,
+            jitter=not NOMINAL_BASELINE,
         )
 
     sweeps = None
@@ -5637,6 +6312,26 @@ def main() -> None:
         measured_frac,
     )
     report["controller"] = ACTIVE_CONTROLLER
+    report.update(
+        experiment_metadata(
+            scenario,
+            n_episodes,
+            main_kp,
+            main_kd,
+            controller_version,
+            args.job_id,
+        )
+    )
+    if ACTIVE_TASK_NAME == "reach":
+        goal = np.asarray(ACTIVE_TASK.get_target_action(0).get("xyz") or [0.0, 0.0, 0.0], dtype=float)
+        gap = minimum_hand_gap(model, data, goal)
+        tolerance = float(getattr(ACTIVE_TASK, "tolerance_m", 0.05))
+        report["hand_min_gap_m"] = float(gap)
+        report["target_reachable"] = bool(gap <= tolerance)
+        print(
+            f"hand workspace: closest gap {gap:.4f} m, "
+            f"tolerance {tolerance:.4f} m, reachable={bool(gap <= tolerance)}"
+        )
     report["stance_reference"] = stance_meta
     if main_batch is not None:
         print_main_batch_summary(
@@ -5669,6 +6364,22 @@ def main() -> None:
         )
         if moderate is not None:
             report["parameter_sweeps_moderate"] = moderate
+    stamp_report_episodes(report)
+    from domain_randomization import analyze_report, model_capabilities, run_configuration
+
+    report["domain_randomization"] = run_configuration(
+        nominal_friction=bool(NOMINAL_FRICTION),
+        sensor_noise_level=float(SENSOR_NOISE_LEVEL),
+        friction_range=tuple(ACTIVE_FRICTION_RANGE),
+        force_range=tuple(ACTIVE_FORCE_RANGE),
+        jitter=not NOMINAL_BASELINE,
+        impact_supported=str(getattr(PROFILE, "impulse_mode", "base")) != "none",
+    )
+    report["nominal_baseline"] = bool(NOMINAL_BASELINE)
+    report["model_capabilities"] = model_capabilities(
+        str(getattr(PROFILE, "impulse_mode", "base"))
+    )
+    report["domain_analysis"] = analyze_report(report)
     save_report(report)
 
 
