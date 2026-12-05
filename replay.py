@@ -52,7 +52,10 @@ def file_sha256(path: Path) -> str | None:
 def asset_names(model_path: str | None) -> list[str]:
     if not model_path:
         return []
-    folder = Path(model_path).parent
+    path = Path(model_path)
+    if not path.is_file():
+        return []
+    folder = path.parent
     if not folder.is_dir():
         return []
     names = [

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "simulator": "mujoco",
+  "workflow": "quick",
+  "model": "models/simple_arm.urdf",
+  "controller": "pd",
+  "mission": "hold",
+  "profile_task": "track_ee",
+  "episodes": 1,
+  "seed": 42,
+  "kp": 40.0,
+  "kd": 3.0,
+  "test_friction": false,
+  "test_impact": false,
+  "test_noise": false,
+  "nominal_baseline": true,
+  "ee_tracking_limit_m": 0.05,
+  "saturation_frac_limit": 0.9
+}

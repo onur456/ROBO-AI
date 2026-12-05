@@ -157,11 +157,24 @@ class JobTimeoutTest(unittest.TestCase):
                 finished = {item["id"]: item for item in job_queue.list_jobs()}["slow"]
                 self.assertEqual(finished["state"], "failed")
                 self.assertIn("Stopped after", finished["error"])
+                log_path = root / "log.txt"
+                text = log_path.read_text(encoding="utf-8")
+                renamed = root / "log-renamed.txt"
+                os.replace(log_path, renamed)
+                self.assertEqual(renamed.read_text(encoding="utf-8"), text)
+                renamed.unlink()
+                self.assertFalse(renamed.exists())
         finally:
             for process in list(job_queue._PROCS.values()):
                 if process.poll() is None:
                     process.kill()
             job_queue._PROCS.clear()
+            for handle in list(job_queue._LOGS.values()):
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            job_queue._LOGS.clear()
             job_queue.QUEUE_DIR = previous_dir
             job_queue.LOCK_PATH = previous_lock
             job_queue.LAST_COMPLETED_PATH = previous_last
@@ -170,9 +183,94 @@ class JobTimeoutTest(unittest.TestCase):
             else:
                 os.environ["ROBO_JOB_TIMEOUT_S"] = previous_timeout
 
+    def test_a_stopped_job_releases_a_log_held_by_its_child(self) -> None:
+        previous_dir = job_queue.QUEUE_DIR
+        previous_lock = job_queue.LOCK_PATH
+        previous_last = job_queue.LAST_COMPLETED_PATH
+        previous_timeout = os.environ.get("ROBO_JOB_TIMEOUT_S")
+        child_pid_path: Path | None = None
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                job_queue.QUEUE_DIR = root / "jobs"
+                job_queue.LOCK_PATH = root / "jobs.lock"
+                job_queue.LAST_COMPLETED_PATH = root / "last_completed.json"
+                os.environ["ROBO_JOB_TIMEOUT_S"] = "1"
+                child_pid_path = root / "child.pid"
+                script = root / "hold_log.py"
+                script.write_text(
+                    "import subprocess, sys, time\n"
+                    "from pathlib import Path\n"
+                    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    f"Path({str(child_pid_path)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
+                log_path = root / "log.txt"
+                job = job_queue.blank_job(
+                    job_id="holdlog",
+                    episodes=1,
+                    argv=[sys.executable, str(script)],
+                    report_path=root / "report.json",
+                    progress_path=root / "progress.json",
+                    log_path=log_path,
+                    label="holdlog",
+                )
+                job_queue.enqueue_record(job, start_runner=False)
+                launched = time.monotonic()
+                job_queue.pump_once()
+                deadline = time.monotonic() + 5
+                while not child_pid_path.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(child_pid_path.is_file(), "the child holding the log did not start")
+                hold = 1.2 - (time.monotonic() - launched)
+                if hold > 0:
+                    time.sleep(hold)
+                job_queue.pump_once()
+                finished = {item["id"]: item for item in job_queue.list_jobs()}["holdlog"]
+                self.assertEqual(finished["state"], "failed")
+                self.assertIn("Stopped after", finished["error"])
+                child_pid = int(child_pid_path.read_text(encoding="utf-8").strip())
+                self.assertFalse(job_queue.pid_alive(child_pid))
+                text = log_path.read_text(encoding="utf-8")
+                renamed = root / "log-renamed.txt"
+                os.replace(log_path, renamed)
+                self.assertEqual(renamed.read_text(encoding="utf-8"), text)
+                renamed.unlink()
+                self.assertFalse(log_path.exists())
+                self.assertFalse(renamed.exists())
+        finally:
+            if child_pid_path is not None and child_pid_path.is_file():
+                try:
+                    leftover = int(child_pid_path.read_text(encoding="utf-8").strip())
+                except ValueError:
+                    leftover = 0
+                if leftover and job_queue.pid_alive(leftover) and os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(leftover)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+            for process in list(job_queue._PROCS.values()):
+                if process.poll() is None:
+                    process.kill()
+            job_queue._PROCS.clear()
+            for handle in list(job_queue._LOGS.values()):
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            job_queue._LOGS.clear()
+            job_queue.QUEUE_DIR = previous_dir
+            job_queue.LOCK_PATH = previous_lock
+            job_queue.LAST_COMPLETED_PATH = previous_last
+            if previous_timeout is None:
+                os.environ.pop("ROBO_JOB_TIMEOUT_S", None)
+            else:
+                os.environ["ROBO_JOB_TIMEOUT_S"] = previous_timeout
 
-class RealReplayTest(unittest.TestCase):
-    def test_a_second_arm_episode_is_compared_with_the_first(self) -> None:
+    def test_a_finished_job_still_writes_a_readable_log(self) -> None:
         previous_dir = job_queue.QUEUE_DIR
         previous_lock = job_queue.LOCK_PATH
         previous_last = job_queue.LAST_COMPLETED_PATH
@@ -182,6 +280,72 @@ class RealReplayTest(unittest.TestCase):
                 job_queue.QUEUE_DIR = root / "jobs"
                 job_queue.LOCK_PATH = root / "jobs.lock"
                 job_queue.LAST_COMPLETED_PATH = root / "last_completed.json"
+                report = root / "report.json"
+                script = root / "quick_job.py"
+                script.write_text(
+                    "import json\n"
+                    "from pathlib import Path\n"
+                    f"Path({str(report)!r}).write_text(json.dumps({{'n_episodes': 1}}), encoding='utf-8')\n"
+                    "print('finished-ok')\n",
+                    encoding="utf-8",
+                )
+                log_path = root / "log.txt"
+                job = job_queue.blank_job(
+                    job_id="quicklog",
+                    episodes=1,
+                    argv=[sys.executable, str(script)],
+                    report_path=report,
+                    progress_path=root / "progress.json",
+                    log_path=log_path,
+                    label="quicklog",
+                )
+                job_queue.enqueue_record(job, start_runner=False)
+                finished = None
+                for _ in range(40):
+                    job_queue.pump_once()
+                    finished = {item["id"]: item for item in job_queue.list_jobs()}["quicklog"]
+                    if finished["state"] in {"completed", "failed"}:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(finished)
+                assert finished is not None
+                self.assertEqual(finished["state"], "completed")
+                text = log_path.read_text(encoding="utf-8")
+                self.assertIn("finished-ok", text)
+                renamed = root / "log-renamed.txt"
+                os.replace(log_path, renamed)
+                self.assertIn("finished-ok", renamed.read_text(encoding="utf-8"))
+                renamed.unlink()
+        finally:
+            for process in list(job_queue._PROCS.values()):
+                if process.poll() is None:
+                    process.kill()
+            job_queue._PROCS.clear()
+            for handle in list(job_queue._LOGS.values()):
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            job_queue._LOGS.clear()
+            job_queue.QUEUE_DIR = previous_dir
+            job_queue.LOCK_PATH = previous_lock
+            job_queue.LAST_COMPLETED_PATH = previous_last
+
+
+class RealReplayTest(unittest.TestCase):
+    def test_a_second_arm_episode_is_compared_with_the_first(self) -> None:
+        previous_dir = job_queue.QUEUE_DIR
+        previous_lock = job_queue.LOCK_PATH
+        previous_last = job_queue.LAST_COMPLETED_PATH
+        previous_pid = job_queue.PID_PATH
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                job_queue.QUEUE_DIR = root / "jobs"
+                job_queue.LOCK_PATH = root / "jobs.lock"
+                job_queue.LAST_COMPLETED_PATH = root / "last_completed.json"
+                job_queue.PID_PATH = root / "runner.pid"
+                job_queue.PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
                 job = enqueue_stress_job(
                     ROOT / "models" / "simple_arm.urdf",
                     1,
@@ -222,10 +386,20 @@ class RealReplayTest(unittest.TestCase):
                 self.assertIn(again["replay"]["verdict"], {"exact", "close"})
                 self.assertEqual(again["replay"]["source_job_id"], job["id"])
                 self.assertEqual(again["manifest"]["seed"], finished["manifest"]["seed"])
+                for job_id in list(job_queue._LOGS):
+                    job_queue._close_log(job_id)
+                for process in list(job_queue._PROCS.values()):
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                job_queue._PROCS.clear()
+                for log_path in (root / "jobs").glob("*/log.txt"):
+                    job_queue._wait_for_log_release(str(log_path))
         finally:
             job_queue.QUEUE_DIR = previous_dir
             job_queue.LOCK_PATH = previous_lock
             job_queue.LAST_COMPLETED_PATH = previous_last
+            job_queue.PID_PATH = previous_pid
 
 
 if __name__ == "__main__":

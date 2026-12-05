@@ -30,10 +30,12 @@ From the repository root, the `roboai` commands use the same job builder without
 python -m roboai init
 python -m roboai validate
 python -m roboai test --config tests/example.yaml
+python -m roboai test --config tests/stress.yaml
 python -m roboai report <job-id>
+python -m roboai compare <baseline-job-id> <candidate-job-id>
 ```
 
-On Windows, `roboai.cmd` runs that module. `init` writes `roboai.json` and refuses to replace an existing file unless `--force` is passed. `validate` does not start a simulation. `test` waits for the MuJoCo job by default; `--no-wait` leaves it queued. `report` also reads an existing report file, including older JSON reports.
+On Windows, `roboai.cmd` runs that module. `init` writes `roboai.json` and refuses to replace an existing file unless `--force` is passed. `validate` does not start a simulation. `test` waits for the MuJoCo job by default; `--no-wait` leaves it queued. `tests/stress.yaml` is a 100-episode stress campaign. Episode seeds stay `seed * 1000003 + episode`. When the batch has more than one chunk of 10, the existing process pool runs those chunks together. `report` reads a single run or a batch from the saved JSON. `compare` pairs two finished reports on shared seeds with the existing exact McNemar test and Holm correction at alpha 0.05. Fewer than 5 paired episodes is `INCONCLUSIVE`. A completed comparison returns exit code 0. A missing run returns 2. A report that cannot be read returns 1.
 
 The dashboard starts with the same command. The report path is filled into the sidebar:
 

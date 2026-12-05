@@ -838,6 +838,82 @@ def command_hits_limit(command: np.ndarray, limits: np.ndarray) -> np.ndarray:
     return (raw < bounds[:, 0] - 1e-9) | (raw > bounds[:, 1] + 1e-9)
 
 
+def limit_span(ranges) -> np.ndarray | None:
+    """Half-width stand-in is the larger absolute endpoint. A missing range has no span."""
+    if ranges is None:
+        return None
+    bounds = np.asarray(ranges, dtype=float)
+    if bounds.ndim != 2 or bounds.shape[1] != 2:
+        return None
+    return np.maximum(np.abs(bounds[:, 0]), np.abs(bounds[:, 1]))
+
+
+def active_limit_mask(flags, ranges) -> np.ndarray:
+    """A limit is active only when its flag is on and a range array exists.
+
+    ``ctrlrange`` of ``[0, 0]`` with ``ctrllimited`` off is MuJoCo's empty
+    placeholder, not a command of zero. A flag that is on keeps a zero-width
+    range as a real limit.
+    """
+    if flags is None or ranges is None:
+        return np.zeros(0, dtype=bool)
+    enabled = np.asarray(flags).astype(bool)
+    span = limit_span(ranges)
+    if span is None or span.shape[0] != enabled.shape[0]:
+        return np.zeros(enabled.shape[0], dtype=bool)
+    return enabled
+
+
+def peak_over_active_limit(values, flags, ranges) -> float | None:
+    """Largest |value| / span for active limits whose span is positive.
+
+    A zero span has no finite ratio. Nothing is divided by a stand-in epsilon.
+    """
+    span = limit_span(ranges)
+    mask = active_limit_mask(flags, ranges)
+    if span is None or mask.size == 0 or not np.any(mask):
+        return None
+    positive = mask & (span > 0.0)
+    if not np.any(positive):
+        return None
+    magnitude = np.abs(np.asarray(values, dtype=float))
+    return float(np.max(magnitude[positive] / span[positive]))
+
+
+def active_limit_exceeded(values, flags, ranges) -> bool:
+    """True when an active limit is met or a zero-width active limit sees a nonzero value."""
+    span = limit_span(ranges)
+    mask = active_limit_mask(flags, ranges)
+    if span is None or mask.size == 0 or not np.any(mask):
+        return False
+    magnitude = np.abs(np.asarray(values, dtype=float))
+    hit = np.zeros(mask.shape[0], dtype=bool)
+    positive = mask & (span > 0.0)
+    zero = mask & (span <= 0.0)
+    if np.any(positive):
+        hit[positive] = magnitude[positive] >= span[positive] - 1e-8
+    if np.any(zero):
+        hit[zero] = magnitude[zero] > 0.0
+    return bool(np.any(hit))
+
+
+def control_step_saturated(raw, applied, ctrllimited, ctrlrange) -> bool:
+    """Control saturation uses ctrlrange only for actuators with ctrllimited on."""
+    mask = active_limit_mask(ctrllimited, ctrlrange)
+    if mask.size == 0 or not np.any(mask):
+        return False
+    outside = np.asarray(command_hits_limit(raw, ctrlrange), dtype=bool) & mask
+    span = limit_span(ctrlrange)
+    at_bound = np.zeros(mask.shape[0], dtype=bool)
+    if span is not None:
+        positive = mask & (span > 0.0)
+        if np.any(positive):
+            at_bound[positive] = (
+                np.abs(np.asarray(applied, dtype=float))[positive] >= span[positive] - 1e-8
+            )
+    return bool(np.any(outside | at_bound)) or active_limit_exceeded(raw, ctrllimited, ctrlrange)
+
+
 def quadruped_safety_reason(
     z: float,
     roll: float,
@@ -1222,11 +1298,37 @@ def _motion_joint_names(model: mujoco.MjModel) -> list[str]:
     return names
 
 
+def urdf_joint_efforts(xml_path: str | Path) -> dict[str, float]:
+    """Joint effort attributes from a URDF. MuJoCo's URDF loader does not copy them."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(str(xml_path)).getroot()
+    except (OSError, ET.ParseError):
+        return {}
+    efforts: dict[str, float] = {}
+    for joint in root.findall("joint"):
+        name = joint.get("name")
+        limit = joint.find("limit")
+        if not name or limit is None or limit.get("effort") is None:
+            continue
+        try:
+            effort = float(limit.get("effort") or "")
+        except ValueError:
+            continue
+        if effort > 0.0:
+            efforts[name] = effort
+    return efforts
+
+
 def auto_inject_actuators(model: mujoco.MjModel, xml_path: str | Path) -> mujoco.MjModel:
     """Add position actuators when a URDF compiled with no motors.
 
     MuJoCo loads the URDF first. If it has no actuators, this writes MJCF
     ``<position>`` tags for every hinge and slide joint and compiles that model.
+    A positive URDF ``effort`` becomes ``forcerange`` with ``forcelimited`` on.
+    Joint position limits are not copied into ``ctrlrange``: the loader leaves
+    ``ctrllimited`` off, and ``[0, 0]`` stays an inactive placeholder.
     """
     if int(model.nu) > 0:
         return model
@@ -1249,6 +1351,15 @@ def auto_inject_actuators(model: mujoco.MjModel, xml_path: str | Path) -> mujoco
         raise RuntimeError(f"Actuator injection failed for {xml_path}: {exc}") from exc
     if int(injected.nu) <= 0:
         raise RuntimeError(f"no actuators found in {xml_path}")
+    efforts = urdf_joint_efforts(xml_path)
+    for index in range(int(injected.nu)):
+        name = mujoco.mj_id2name(injected, mujoco.mjtObj.mjOBJ_ACTUATOR, index) or ""
+        effort = efforts.get(name)
+        if effort is None:
+            continue
+        injected.actuator_forcelimited[index] = 1
+        injected.actuator_forcerange[index, 0] = -float(effort)
+        injected.actuator_forcerange[index, 1] = float(effort)
     return injected
 
 
@@ -2047,8 +2158,11 @@ def simulate_episode(
         ctrl_buf: deque[np.ndarray] = deque(maxlen=delay + 1)
         last_desired: np.ndarray | None = None
         limits = np.array(model.actuator_ctrlrange, copy=True)
-        limit_abs = np.maximum(np.abs(limits[:, 0]), np.abs(limits[:, 1]))
-        act_dofs, act_gears = actuator_dof_gears(model)
+        ctrl_flags = np.array(model.actuator_ctrllimited, copy=True)
+        force_limits = np.array(model.actuator_forcerange, copy=True)
+        force_flags = np.array(model.actuator_forcelimited, copy=True)
+        ctrl_active = active_limit_mask(ctrl_flags, limits)
+        force_active = active_limit_mask(force_flags, force_limits)
         obs_rng = (
             np.random.default_rng(int(pert["seed"]))
             if noise_q > 0.0 or noise_v > 0.0
@@ -2064,9 +2178,10 @@ def simulate_episode(
         sag_below = False
         max_abs_ctrl = 0.0
         max_abs_ctrl_raw = 0.0
-        max_util_raw = 0.0
-        max_tau_over_limit = 0.0
-        sat_steps = 0
+        max_util_raw = None
+        max_tau_over_limit = None
+        control_sat_steps = 0
+        force_sat_steps = 0
         hit_limit = False
         min_z = z_start
         max_abs_roll = 0.0
@@ -2166,14 +2281,16 @@ def simulate_episode(
             raw = np.array(ctrl_buf[0], copy=True)
             data.ctrl[:] = raw
             max_abs_ctrl_raw = max(max_abs_ctrl_raw, float(np.max(np.abs(raw))))
-            util = float(np.max(np.abs(raw) / np.maximum(limit_abs, 1e-9)))
-            max_util_raw = max(max_util_raw, util)
-            exceeded = bool(np.any(command_hits_limit(raw, limits)))
-            np.clip(data.ctrl, limits[:, 0], limits[:, 1], out=data.ctrl)
-            applied_util = np.abs(data.ctrl) / np.maximum(limit_abs, 1e-9)
-            if bool(exceeded) or float(np.max(applied_util)) >= 1.0 - 1e-6:
-                sat_steps += 1
-                hit_limit = True
+            if np.any(ctrl_active):
+                clipped = np.array(raw, copy=True)
+                np.clip(clipped, limits[:, 0], limits[:, 1], out=clipped)
+                data.ctrl[ctrl_active] = clipped[ctrl_active]
+                util = peak_over_active_limit(raw, ctrl_flags, limits)
+                if util is not None:
+                    max_util_raw = util if max_util_raw is None else max(max_util_raw, util)
+                if control_step_saturated(raw, data.ctrl, ctrl_flags, limits):
+                    control_sat_steps += 1
+                    hit_limit = True
             max_abs_ctrl = max(max_abs_ctrl, float(np.max(np.abs(data.ctrl))))
             if impulse_body_id != int(torso_body_id):
                 data.xfrc_applied[torso_body_id] = 0.0
@@ -2188,9 +2305,15 @@ def simulate_episode(
                 height_offset=height_offset,
             )
             mujoco.mj_step(model, data)
-            tau = np.abs(np.asarray(data.qfrc_actuator[act_dofs], dtype=float))
-            tau_lim = np.maximum(np.abs(act_gears) * limit_abs, 1e-9)
-            max_tau_over_limit = max(max_tau_over_limit, float(np.max(tau / tau_lim)))
+            if np.any(force_active):
+                actuator_force = np.asarray(data.actuator_force, dtype=float)
+                ratio = peak_over_active_limit(actuator_force, force_flags, force_limits)
+                if ratio is not None:
+                    max_tau_over_limit = (
+                        ratio if max_tau_over_limit is None else max(max_tau_over_limit, ratio)
+                    )
+                if active_limit_exceeded(actuator_force, force_flags, force_limits):
+                    force_sat_steps += 1
             z = body_height(model, data)
             roll, pitch, tilt = body_roll_pitch_tilt(model, data)
             speed = body_speed(model, data)
@@ -2343,7 +2466,10 @@ def simulate_episode(
     z_ref_use = z_ref if z_ref is not None else STANCE_THRESH.get("z_ref")
     robot_type = str(getattr(PROFILE, "robot_type", "legged"))
     task = getattr(PROFILE, "task", None)
-    sat_frac = (sat_steps / len(zs)) if zs else 0.0
+    n_samples = len(zs)
+    control_frac = (control_sat_steps / n_samples) if n_samples and np.any(ctrl_active) else None
+    force_frac = (force_sat_steps / n_samples) if n_samples and np.any(force_active) else None
+    sat_frac = control_frac
     track_ee = uses_ee_failure(task, robot_type)
     if ACTIVE_TASK_NAME in ("walk", "reach"):
         # The Go2 standing-height file scores hold. Walk and reach keep fall / saturation only.
@@ -2366,7 +2492,8 @@ def simulate_episode(
         else getattr(PROFILE, "ee_tracking_limit_m", None),
         saturation_frac=sat_frac,
         saturation_frac_limit=getattr(PROFILE, "saturation_frac_limit", None),
-        max_tau_over_limit=float(max_tau_over_limit),
+        force_saturation_frac=force_frac,
+        max_tau_over_limit=max_tau_over_limit,
         tau_over_limit_limit=getattr(PROFILE, "tau_over_limit_limit", None),
     )
     stance_loss = bool(outcome["stance_loss"])
@@ -2453,7 +2580,9 @@ def simulate_episode(
             "joint_position_variance": float(joint_position_variance),
             "joint_limit_steps": int(joint_limit_steps),
             "max_joint_limit_excess": float(max_joint_limit_excess),
-            "saturation_frac": float(sat_frac),
+            "saturation_frac": None if sat_frac is None else float(sat_frac),
+            "control_saturation_frac": None if control_frac is None else float(control_frac),
+            "force_saturation_frac": None if force_frac is None else float(force_frac),
             "min_z": float(min_z),
             "min_z_step": int(min_z_step),
             "min_z_pos": [float(value) for value in min_z_pos],
@@ -2514,8 +2643,12 @@ def simulate_episode(
         "max_abs_ctrl": max_abs_ctrl,
         "max_abs_ctrl_raw": max_abs_ctrl_raw,
         "max_util_raw": max_util_raw,
-        "max_tau_over_limit": float(max_tau_over_limit),
-        "saturation_frac": (sat_steps / len(zs)) if zs else 0.0,
+        "max_tau_over_limit": max_tau_over_limit,
+        "saturation_frac": None if sat_frac is None else float(sat_frac),
+        "control_saturation_frac": None if control_frac is None else float(control_frac),
+        "force_saturation_frac": None if force_frac is None else float(force_frac),
+        "control_limit": "active" if np.any(ctrl_active) else "n/a",
+        "force_limit": "active" if np.any(force_active) else "n/a",
         "hit_limit": hit_limit,
         "y_end": ys[-1] if ys else 0.0,
         "max_abs_y": max((abs(y) for y in ys), default=0.0),
@@ -2782,15 +2915,18 @@ def probe_torque_limit(
             hip_limit = float(np.min(np.abs(written[hip_i])))
             calf_limit = float(np.min(np.abs(written[calf_i])))
             hit = "yes" if result["hit_limit"] else "no"
-            sat = float(result["saturation_frac"])
+            sat = result["saturation_frac"]
+            tau_ratio = result["max_tau_over_limit"]
+            sat_txt = "N/A" if sat is None else format_sat_pct(float(sat))
+            tau_txt = "N/A" if tau_ratio is None else f"{float(tau_ratio):.3f}"
             print(
                 f"  {label} ctrlrange: hip=[{written[hip_i, 0]:.2f}, {written[hip_i, 1]:.2f}] "
                 f"calf=[{written[calf_i, 0]:.2f}, {written[calf_i, 1]:.2f}]  "
                 f"{episode_status(result)}, z_end={result['z_end']:.4f}, "
                 f"z_min={result['min_z']:.4f}  "
                 f"max|ctrl|_raw={result['max_abs_ctrl_raw']:.3f}  "
-                f"max|tau|/limit={result['max_tau_over_limit']:.3f}  "
-                f"sat={format_sat_pct(sat)} ({saturation_note(sat)})  "
+                f"max|tau|/limit={tau_txt}  "
+                f"sat={sat_txt} ({saturation_note(None if sat is None else float(sat))})  "
                 f"ceiling hip={hip_limit:.2f} calf={calf_limit:.2f}  hit={hit}"
             )
     finally:
@@ -3188,30 +3324,34 @@ def run_stress_batch(
     foot_ids = find_foot_geom_ids(model)
 
     for episode, friction, lateral_force in specs:
-        result = simulate_episode(
-            model,
-            data,
-            target_qpos,
-            friction_geoms,
-            torso_body_id,
-            friction,
-            lateral_force,
-            kp,
-            kd,
-            episode=int(episode),
-            jitter=bool(jitter),
-            keep_window=keep_windows,
-            record_trace=False,
-            factor=factor,
-            gravity_ff=gravity_ff,
-            keyframe_ff=keyframe_ff,
-            ff_ctrl=ff_ctrl,
-            target_override=target_override,
-            stance_ref_z=stance_ref_z,
-            stance_loss_frac=stance_loss_frac,
-            foot_ids=foot_ids,
-            controller_name=controller_name or ACTIVE_CONTROLLER,
-        )
+        try:
+            result = simulate_episode(
+                model,
+                data,
+                target_qpos,
+                friction_geoms,
+                torso_body_id,
+                friction,
+                lateral_force,
+                kp,
+                kd,
+                episode=int(episode),
+                jitter=bool(jitter),
+                keep_window=keep_windows,
+                record_trace=False,
+                factor=factor,
+                gravity_ff=gravity_ff,
+                keyframe_ff=keyframe_ff,
+                ff_ctrl=ff_ctrl,
+                target_override=target_override,
+                stance_ref_z=stance_ref_z,
+                stance_loss_frac=stance_loss_frac,
+                foot_ids=foot_ids,
+                controller_name=controller_name or ACTIVE_CONTROLLER,
+            )
+        except Exception as exc:
+            episodes.append(_episode_error_record(int(episode), float(friction), float(lateral_force), exc))
+            continue
         record = {
             **{
                 k: v
@@ -3259,6 +3399,8 @@ def summarize_episode_lists(
     survived_force: list[float],
 ) -> dict:
     n_episodes = len(episodes)
+    n_errors = sum(1 for ep in episodes if ep.get("error"))
+    n_finished = n_episodes - n_errors
     n_failures = len(failed_episodes)
     n_sag = sum(1 for ep in episodes if ep.get("sag_below_0_20"))
     n_tilt = sum(1 for ep in episodes if ep.get("fail_fall") or ep.get("fail_tilt"))
@@ -3277,35 +3419,35 @@ def summarize_episode_lists(
     for ep in failed_episodes:
         key = str(ep.get("fail_reason") or "unknown")
         reasons[key] = reasons.get(key, 0) + 1
-    lo, hi = wilson_ci(n_failures, n_episodes)
-    sag_lo, sag_hi = wilson_ci(n_sag, n_episodes)
+    lo, hi = wilson_ci(n_failures, n_finished)
+    sag_lo, sag_hi = wilson_ci(n_sag, n_finished)
     min_zs = [float(ep["min_z"]) for ep in episodes if ep.get("min_z") is not None]
     max_rolls = [
         float(ep["max_abs_roll"]) for ep in episodes if ep.get("max_abs_roll") is not None
     ]
-    return {
+    summary = {
         "kp": kp,
         "kd": kd,
         "n_episodes": n_episodes,
         "n_failures": n_failures,
-        "n_survived": n_episodes - n_failures,
-        "failure_rate": n_failures / n_episodes if n_episodes else 0.0,
+        "n_survived": n_finished - n_failures,
+        "failure_rate": n_failures / n_finished if n_finished else 0.0,
         "failure_rate_ci95": [lo, hi],
         "n_sag": n_sag,
-        "sag_rate": n_sag / n_episodes if n_episodes else 0.0,
+        "sag_rate": n_sag / n_finished if n_finished else 0.0,
         "sag_rate_ci95": [sag_lo, sag_hi],
         "n_tilt": n_tilt,
-        "tilt_rate": n_tilt / n_episodes if n_episodes else 0.0,
-        "tilt_rate_ci95": list(wilson_ci(n_tilt, n_episodes)),
+        "tilt_rate": n_tilt / n_finished if n_finished else 0.0,
+        "tilt_rate_ci95": list(wilson_ci(n_tilt, n_finished)),
         "n_fall": n_tilt,
-        "fall_rate": n_tilt / n_episodes if n_episodes else 0.0,
-        "fall_rate_ci95": list(wilson_ci(n_tilt, n_episodes)),
+        "fall_rate": n_tilt / n_finished if n_finished else 0.0,
+        "fall_rate_ci95": list(wilson_ci(n_tilt, n_finished)),
         "n_stance_loss": n_stance_loss,
-        "stance_loss_rate": n_stance_loss / n_episodes if n_episodes else 0.0,
-        "stance_loss_rate_ci95": list(wilson_ci(n_stance_loss, n_episodes)),
+        "stance_loss_rate": n_stance_loss / n_finished if n_finished else 0.0,
+        "stance_loss_rate_ci95": list(wilson_ci(n_stance_loss, n_finished)),
         "n_degradation": n_degradation,
-        "degradation_rate": n_degradation / n_episodes if n_episodes else 0.0,
-        "degradation_rate_ci95": list(wilson_ci(n_degradation, n_episodes)),
+        "degradation_rate": n_degradation / n_finished if n_finished else 0.0,
+        "degradation_rate_ci95": list(wilson_ci(n_degradation, n_finished)),
         "stance_ref_z": STANCE_REF.get("z"),
         "stance_loss_frac": STANCE_REF.get("frac"),
         "n_before_impact": n_before,
@@ -3326,6 +3468,46 @@ def summarize_episode_lists(
             np.mean([float(ep["saturation_frac"]) for ep in episodes if ep.get("saturation_frac") is not None])
         ) if any(ep.get("saturation_frac") is not None for ep in episodes) else None,
     }
+    n_errors = sum(1 for ep in episodes if ep.get("error"))
+    if n_errors:
+        summary["n_episode_errors"] = n_errors
+    return summary
+
+
+def _episode_error_record(episode: int, friction: float, lateral_force: float, exc: BaseException) -> dict:
+    """One episode that raised. Metrics stay absent instead of being filled with zeros."""
+    return {
+        "episode": int(episode),
+        "seed": int(episode_seed(int(episode))),
+        "friction": float(friction),
+        "lateral_force": float(lateral_force),
+        "error": f"{type(exc).__name__}: {exc}",
+    }
+
+
+def _chunk_error_part(payload: dict, exc: BaseException) -> dict:
+    """Keep the other chunks when one worker fails before it can return episodes."""
+    episodes = []
+    for spec in payload.get("specs") or []:
+        episode, friction, lateral_force = spec
+        episodes.append(_episode_error_record(int(episode), float(friction), float(lateral_force), exc))
+    return summarize_episode_lists(
+        float(payload.get("kp") or 0.0),
+        float(payload.get("kd") or 0.0),
+        episodes,
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+
+
+def _run_chunk_isolated(payload: dict) -> dict:
+    try:
+        return _run_chunk(payload)
+    except Exception as exc:
+        return _chunk_error_part(payload, exc)
 
 
 def sample_uniform(rng: np.random.Generator, bounds: tuple[float, float]) -> float:
@@ -3543,16 +3725,20 @@ def run_stress_batch_parallel(
     parts: list[dict] = []
     done_episodes = 0
     if not use_pool:
-        parts = [_run_chunk(payload) for payload in payloads]
+        parts = [_run_chunk_isolated(payload) for payload in payloads]
         done_episodes = total_episodes
         write_batch_progress(done_episodes, total_episodes)
     else:
         with ProcessPoolExecutor(max_workers=max(1, n_workers)) as pool:
             futures = {pool.submit(_run_chunk, payload): payload for payload in payloads}
             for future in as_completed(futures):
-                part = future.result()
+                payload = futures[future]
+                try:
+                    part = future.result()
+                except Exception as exc:
+                    part = _chunk_error_part(payload, exc)
                 parts.append(part)
-                done_episodes += len(part.get("episodes") or futures[future]["specs"])
+                done_episodes += len(part.get("episodes") or payload["specs"])
                 write_batch_progress(done_episodes, total_episodes)
     elapsed = time.perf_counter() - started
     batch = merge_batch_parts(parts, kp, kd)
@@ -4633,12 +4819,13 @@ def print_main_batch_summary(
 
 def task_report_counts(episodes: list[dict]) -> dict:
     """Separate task success from safety failures. Wilson stays on each count."""
-    n = len(episodes)
-    if n == 0 or "task_success" not in episodes[0]:
+    scored = [ep for ep in episodes if ep.get("task_success") is not None and ep.get("safety_failure") is not None]
+    n = len(scored)
+    if n == 0:
         return {}
-    n_task = sum(1 for ep in episodes if ep.get("task_success"))
-    n_safety = sum(1 for ep in episodes if ep.get("safety_failure"))
-    cases = [str(ep.get("outcome") or outcome_case(bool(ep.get("task_success")), bool(ep.get("safety_failure")))) for ep in episodes]
+    n_task = sum(1 for ep in scored if ep.get("task_success"))
+    n_safety = sum(1 for ep in scored if ep.get("safety_failure"))
+    cases = [str(ep.get("outcome") or outcome_case(bool(ep.get("task_success")), bool(ep.get("safety_failure")))) for ep in scored]
     return {
         "n_task_success": int(n_task),
         "task_success_rate": n_task / n,
@@ -4676,6 +4863,15 @@ def stamp_report_episodes(report: dict) -> None:
         for key, value in identity.items():
             if episode.get(key) in (None, ""):
                 episode[key] = value
+        if episode.get("episode_id") in (None, ""):
+            number = episode.get("episode")
+            job = identity.get("job_id") or ""
+            if number is not None and job:
+                episode["episode_id"] = f"{job}:{int(number)}"
+            elif episode.get("seed") is not None:
+                episode["episode_id"] = f"seed:{int(episode['seed'])}"
+            elif number is not None:
+                episode["episode_id"] = f"episode:{int(number)}"
 
 
 def report_from_batch(
@@ -4716,6 +4912,7 @@ def report_from_batch(
         "elapsed_s": batch.get("elapsed_s"),
         "n_workers": batch.get("n_workers"),
         "n_chunks": batch.get("n_chunks"),
+        "used_process_pool": batch.get("used_process_pool"),
         "kp": batch["kp"],
         "kd": batch["kd"],
         "floor_geom_id": int(floor_id),
@@ -5725,6 +5922,7 @@ def classify_episode_outcome(
     saturation_frac_limit: float | None = None,
     max_tau_over_limit: float | None = None,
     tau_over_limit_limit: float | None = None,
+    force_saturation_frac: float | None = None,
 ) -> dict:
     """Stance uses fall or stance_loss. track_ee uses end-effector error or saturation."""
     stance_loss = False
@@ -5768,7 +5966,13 @@ def classify_episode_outcome(
         and max_tau_over_limit is not None
         and float(max_tau_over_limit) > float(tau_over_limit_limit)
     )
-    torque_fail = bool(frac_bad or peak_bad)
+    force_bad = (
+        track
+        and saturation_frac_limit is not None
+        and force_saturation_frac is not None
+        and float(force_saturation_frac) > float(saturation_frac_limit)
+    )
+    torque_fail = bool(frac_bad or peak_bad or force_bad)
     if fail_reason is None and ee_fail:
         fail_reason = "ee_tracking_error"
     elif fail_reason is None and torque_fail:

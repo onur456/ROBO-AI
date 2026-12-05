@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -17,6 +18,11 @@ from roboai.cli import cmd_test, main
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "tests" / "example.yaml"
 PYTHON = sys.executable
+
+
+class _TtyInput(io.StringIO):
+    def isatty(self) -> bool:
+        return True
 
 
 def _run(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -84,10 +90,85 @@ class InitValidateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             path = root / "roboai.json"
-            path.write_text('{"keep": true}\n', encoding="utf-8")
+            original = '{"keep": true}\n'
+            path.write_text(original, encoding="utf-8")
             code = main(["init", "--dir", str(root), "--non-interactive"])
             self.assertEqual(code, 2)
-            self.assertEqual(path.read_text(encoding="utf-8"), '{"keep": true}\n')
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_init_answer_n_keeps_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "roboai.json"
+            original = '{"keep": true}\n'
+            path.write_text(original, encoding="utf-8")
+            before = path.read_bytes()
+            with patch("sys.stdin", _TtyInput("n\n")):
+                code = main(["init", "--dir", str(root)])
+            self.assertEqual(code, 2)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_init_empty_answer_keeps_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "roboai.json"
+            original = '{"keep": true}\n'
+            path.write_text(original, encoding="utf-8")
+            before = path.read_bytes()
+            with patch("sys.stdin", _TtyInput("\n")):
+                code = main(["init", "--dir", str(root)])
+            self.assertEqual(code, 2)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_init_eof_keeps_the_file_without_a_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "roboai.json"
+            original = '{"keep": true}\n'
+            path.write_text(original, encoding="utf-8")
+            ran = subprocess.run(
+                [PYTHON, "-m", "roboai", "init", "--dir", str(root)],
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ran.returncode, 2, ran.stderr)
+            self.assertNotIn("Traceback", ran.stderr)
+            self.assertNotIn("EOFError", ran.stderr)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            empty = subprocess.run(
+                [PYTHON, "-m", "roboai", "init", "--dir", str(root)],
+                cwd=ROOT,
+                input="",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(empty.returncode, 2, empty.stderr)
+            self.assertNotIn("Traceback", empty.stderr)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_init_force_replaces_without_a_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "roboai.json"
+            path.write_text('{"keep": true}\n', encoding="utf-8")
+            ran = subprocess.run(
+                [PYTHON, "-m", "roboai", "init", "--dir", str(root), "--force"],
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertNotIn("Traceback", ran.stderr)
+            self.assertNotIn("Overwrite?", ran.stdout)
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn('"keep"', text)
+            self.assertIn("simple_arm", text)
 
     def test_validate_rejects_an_unknown_workflow(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

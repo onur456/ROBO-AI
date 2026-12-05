@@ -1,0 +1,20 @@
+# Stress campaign for the shipped arm. Seeds are seed * 1000003 + episode.
+# simple_arm has no external impact, so test_impact stays off.
+schema_version: 1
+simulator: mujoco
+workflow: stress
+model: models/simple_arm.urdf
+controller: pd
+mission: hold
+profile_task: track_ee
+episodes: 100
+seed: 42
+kp: 40.0
+kd: 3.0
+test_friction: true
+test_impact: false
+test_noise: true
+sensor_noise_level: 0.03
+nominal_baseline: false
+ee_tracking_limit_m: 0.05
+saturation_frac_limit: 0.9

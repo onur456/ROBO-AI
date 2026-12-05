@@ -21,6 +21,7 @@ CHUNK_SIZE = 10
 
 _PROCS: dict[str, subprocess.Popen[str]] = {}
 _LOGS: dict[str, object] = {}
+_RUNNER: subprocess.Popen[str] | None = None
 
 
 def worker_cap() -> int:
@@ -229,26 +230,65 @@ def runner_alive() -> bool:
     return pid_alive(pid)
 
 
+def apply_runner_env() -> None:
+    """Point this process at the queue paths published by the parent runner."""
+    global QUEUE_DIR, LOCK_PATH, PID_PATH, LAST_COMPLETED_PATH
+    if os.environ.get("ROBO_QUEUE_DIR"):
+        QUEUE_DIR = Path(os.environ["ROBO_QUEUE_DIR"])
+    if os.environ.get("ROBO_LOCK_PATH"):
+        LOCK_PATH = Path(os.environ["ROBO_LOCK_PATH"])
+    if os.environ.get("ROBO_PID_PATH"):
+        PID_PATH = Path(os.environ["ROBO_PID_PATH"])
+    if os.environ.get("ROBO_LAST_COMPLETED"):
+        LAST_COMPLETED_PATH = Path(os.environ["ROBO_LAST_COMPLETED"])
+
+
+def runner_log_path() -> Path:
+    return PID_PATH.parent / "runner.log"
+
+
+def _retire_runner_handle() -> None:
+    """Record the exit of a runner this process started, once that process is gone."""
+    global _RUNNER
+    if _RUNNER is None:
+        return
+    _RUNNER.poll()
+    if _RUNNER.returncode is not None or not runner_alive():
+        _RUNNER = None
+
+
 def ensure_runner() -> None:
     if runner_alive():
         return
+    _retire_runner_handle()
     PID_PATH.parent.mkdir(parents=True, exist_ok=True)
     if PID_PATH.is_file():
         PID_PATH.unlink(missing_ok=True)
-    log_path = ROOT / "queue" / "runner.log"
+    log_path = runner_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_handle = open(log_path, "a", encoding="utf-8")
+    env = os.environ.copy()
+    env["ROBO_QUEUE_DIR"] = str(QUEUE_DIR)
+    env["ROBO_LOCK_PATH"] = str(LOCK_PATH)
+    env["ROBO_PID_PATH"] = str(PID_PATH)
+    env["ROBO_LAST_COMPLETED"] = str(LAST_COMPLETED_PATH)
     flags = 0
     if os.name == "nt":
         flags = 0x08000000 | 0x00000200
-    process = subprocess.Popen(
-        [sys.executable, "-m", "job_queue"],
-        cwd=ROOT,
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        creationflags=flags,
-    )
-    PID_PATH.write_text(str(process.pid), encoding="utf-8")
+    log_handle = open(log_path, "a", encoding="utf-8")
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "job_queue"],
+            cwd=ROOT,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=flags,
+        )
+        PID_PATH.write_text(str(process.pid), encoding="utf-8")
+        global _RUNNER
+        _RUNNER = process
+    finally:
+        log_handle.close()
 
 
 def _read_progress(path: str | None) -> tuple[int, int] | None:
@@ -322,29 +362,83 @@ def _age_seconds(job: dict) -> float | None:
     return (datetime.now(timezone.utc) - started).total_seconds()
 
 
+def _close_log(job_id: str) -> None:
+    handle = _LOGS.pop(str(job_id), None)
+    if handle is None:
+        return
+    try:
+        handle.flush()
+    except OSError:
+        pass
+    try:
+        handle.close()
+    except OSError:
+        pass
+
+
+def _log_replaceable(path: Path) -> bool:
+    """True when this process can rename the log. A held Windows handle cannot."""
+    probe = path.with_name(f".{path.name}.{os.getpid()}.release")
+    try:
+        os.replace(path, probe)
+    except OSError:
+        return False
+    try:
+        os.replace(probe, path)
+    except OSError:
+        try:
+            if probe.is_file():
+                os.replace(probe, path)
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def _wait_for_log_release(path: str | None) -> None:
+    """After a Windows kill, wait until worker handles no longer pin the log."""
+    if os.name != "nt" or not path:
+        return
+    target = Path(path)
+    deadline = time.monotonic() + 2.0
+    while target.is_file():
+        if _log_replaceable(target):
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.05)
+
+
 def _kill_job(job: dict) -> None:
+    """Stop this job. On Windows also stop the workers that inherited its log."""
     process = _PROCS.get(str(job["id"]))
-    if process is not None and process.poll() is None:
+    pid = int(process.pid) if process is not None else None
+    if pid is None and job.get("pid"):
+        pid = int(job["pid"])
+    own_process = pid is not None and pid != os.getpid()
+    if own_process and os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            if process is not None and process.poll() is None:
+                process.kill()
+    elif process is not None and process.poll() is None:
         process.kill()
+    elif own_process:
+        try:
+            os.kill(int(pid), 9)
+        except OSError:
+            pass
+    if process is not None:
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        return
-    pid = job.get("pid")
-    if not pid:
-        return
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(int(pid))],
-            capture_output=True,
-            text=True,
-        )
-        return
-    try:
-        os.kill(int(pid), 9)
-    except OSError:
-        pass
 
 
 def _finish(job: dict, code: int | None) -> None:
@@ -433,24 +527,21 @@ def pump_once() -> None:
                 age = _age_seconds(job)
                 if age is not None and age > job_timeout_s():
                     _kill_job(job)
+                    _PROCS.pop(str(job["id"]), None)
+                    _close_log(str(job["id"]))
+                    _wait_for_log_release(job.get("log_path"))
                     _finish(job, 1)
                     job["error"] = (
                         f"Stopped after {job_timeout_s():.0f}s. "
                         "Set ROBO_JOB_TIMEOUT_S to change the limit."
                     )
-                    _PROCS.pop(str(job["id"]), None)
-                    log_handle = _LOGS.pop(str(job["id"]), None)
-                    if log_handle is not None:
-                        log_handle.close()
                     save_job(job)
                     continue
                 save_job(job)
                 continue
             _finish(job, code)
             _PROCS.pop(str(job["id"]), None)
-            log_handle = _LOGS.pop(str(job["id"]), None)
-            if log_handle is not None:
-                log_handle.close()
+            _close_log(str(job["id"]))
             save_job(job)
         in_use = sum(int(job.get("workers_assigned") or 0) for job in jobs if job.get("state") == "running")
         cap = worker_cap()
@@ -472,6 +563,7 @@ def pump_once() -> None:
 
 
 def serve() -> None:
+    apply_runner_env()
     PID_PATH.parent.mkdir(parents=True, exist_ok=True)
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     while True:

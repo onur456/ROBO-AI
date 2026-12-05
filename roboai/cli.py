@@ -47,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("run_id", help="Job id, or a path to a report JSON file.")
     report.add_argument("--queue-dir", help="Job directory. Default: the repository queue.")
     report.set_defaults(func=cmd_report)
+
+    compare = sub.add_parser("compare", help="Compare two finished runs on shared seeds.")
+    compare.add_argument("baseline_run_id", help="Baseline job id, or a path to its report JSON.")
+    compare.add_argument("candidate_run_id", help="Candidate job id, or a path to its report JSON.")
+    compare.add_argument("--queue-dir", help="Job directory. Default: the repository queue.")
+    compare.set_defaults(func=cmd_compare)
     return parser
 
 
@@ -60,19 +66,35 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
+def _accept_overwrite(dest: Path, *, force: bool, non_interactive: bool) -> bool:
+    """True when init may write dest. A declined answer leaves the file alone."""
+    if force or not dest.exists():
+        return True
+    if non_interactive or not sys.stdin.isatty():
+        print(f"Refusing to overwrite {dest}. Pass --force to replace it.", file=sys.stderr)
+        return False
+    try:
+        answer = input(f"{dest} exists. Overwrite? [y/N] ")
+    except EOFError:
+        print("Left the existing configuration in place.")
+        return False
+    if answer.strip().lower() not in {"y", "yes"}:
+        print("Left the existing configuration in place.")
+        return False
+    return True
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     from application.project_config import default_project, dump_project
 
     folder = Path(args.dir) if args.dir else Path.cwd()
     dest = folder / ("roboai.yaml" if args.yaml else "roboai.json")
-    if dest.exists() and not args.force:
-        if args.non_interactive or not sys.stdin.isatty():
-            print(f"Refusing to overwrite {dest}. Pass --force to replace it.", file=sys.stderr)
-            return 2
-        answer = input(f"{dest} exists. Overwrite? [y/N] ")
-        if answer.strip().lower() not in {"y", "yes"}:
-            print("Left the existing configuration in place.")
-            return 2
+    if not _accept_overwrite(
+        dest,
+        force=bool(args.force),
+        non_interactive=bool(args.non_interactive),
+    ):
+        return 2
     document, notes = default_project()
     folder.mkdir(parents=True, exist_ok=True)
     text = _dump_yaml(document) if args.yaml else dump_project(document)
@@ -185,7 +207,15 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def format_report(report: dict, *, report_path: str | None = None) -> str:
     """Text for one existing report. Missing fields stay missing."""
+    from application.campaign_summary import campaign_lines
+
     lines: list[str] = []
+    n_episodes = _optional_int(report.get("n_episodes"))
+    if n_episodes is None and isinstance(report.get("episodes"), list):
+        n_episodes = len(report["episodes"])
+    if n_episodes is not None and n_episodes >= 100:
+        lines.append("Robo AI Stress Test")
+        lines.append("")
     if report_path:
         lines.append(f"Report: {report_path}")
     lines.append(f"Episodes: {_field(report, 'n_episodes', 'episode_count')}")
@@ -209,7 +239,89 @@ def format_report(report: dict, *, report_path: str | None = None) -> str:
     mission = report.get("mission")
     if isinstance(mission, str) and mission:
         lines.append(f"Mission: {mission}")
+    lines.extend(campaign_lines(report))
     return "\n".join(lines)
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    _bind_queue(args.queue_dir)
+    from application.campaign_summary import regression_text
+
+    baseline, baseline_code = _load_finished_report(str(args.baseline_run_id))
+    if baseline_code != 0 or baseline is None:
+        return baseline_code or 1
+    candidate, candidate_code = _load_finished_report(str(args.candidate_run_id))
+    if candidate_code != 0 or candidate is None:
+        return candidate_code or 1
+    print(
+        regression_text(
+            baseline,
+            candidate,
+            baseline_id=str(args.baseline_run_id),
+            candidate_id=str(args.candidate_run_id),
+        )
+    )
+    return 0
+
+
+def _load_finished_report(target: str) -> tuple[dict | None, int]:
+    path = Path(target)
+    if path.is_file():
+        return _read_report_file(path)
+    import job_queue
+
+    job_path = job_queue.QUEUE_DIR / f"{target}.json"
+    if not job_path.is_file():
+        print(f"No job or report found for {target}.", file=sys.stderr)
+        return None, 2
+    try:
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Could not read {job_path}: {exc}", file=sys.stderr)
+        return None, 1
+    if not isinstance(job, dict):
+        print("The job file is not a JSON object.", file=sys.stderr)
+        return None, 1
+    state = str(job.get("state") or "unknown")
+    if state in {"queued", "running"}:
+        print(f"Job {target} is {state}. The report is not ready.", file=sys.stderr)
+        return None, 2
+    report_path = job.get("report_path")
+    file = Path(str(report_path or ""))
+    if not report_path or not file.is_file():
+        print(f"Report file is missing for {target}.", file=sys.stderr)
+        if job.get("error"):
+            print(str(job["error"]), file=sys.stderr)
+        return None, 1 if state == "failed" else 2
+    return _read_report_file(file)
+
+
+def _read_report_file(path: Path) -> tuple[dict | None, int]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Could not read {path}: {exc}", file=sys.stderr)
+        return None, 1
+    if not isinstance(payload, dict):
+        print("The file is not a JSON object.", file=sys.stderr)
+        return None, 1
+    if "argv" in payload and "state" in payload:
+        report_path = payload.get("report_path")
+        file = Path(str(report_path or ""))
+        if file.is_file() and file.resolve() != path.resolve():
+            return _read_report_file(file)
+        print("Report file is missing.", file=sys.stderr)
+        return None, 2
+    return payload, 0
+
+
+def _optional_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _report_job(job: dict) -> int:
